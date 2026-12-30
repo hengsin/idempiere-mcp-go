@@ -13,6 +13,8 @@ Standalone, zero-dependency Go implementation of the [Model Context Protocol (MC
 - **Zero External Dependencies** — Built solely on the Go standard library (static binary, tiny distroless Docker image, fast Cloud Run cold starts).
 - **Cloud Run Ready** — Includes `Dockerfile`, `PORT` support, graceful shutdown, and an optional zero-dependency Cloud Firestore REST `StateStore` for multi-instance / scale-to-zero OAuth 2.1 flows.
 
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the component breakdown, target resolver design, SSRF controls, and security boundaries.
+
 ## Target Modes
 
 | Mode | Configuration | MCP Endpoint |
