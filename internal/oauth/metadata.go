@@ -9,8 +9,9 @@ import (
 const ScopeIDempiere = "idempiere"
 
 // ResolvePublicOrigin resolves scheme://host[:port] honoring an explicit publicURL
-// (to prevent Host header spoofing) or reverse-proxy X-Forwarded-* headers.
-func ResolvePublicOrigin(r *http.Request, explicitPublicURL string) string {
+// (recommended in production to prevent Host header spoofing). Reverse-proxy
+// X-Forwarded-* headers are only trusted when trustProxyHops > 0.
+func ResolvePublicOrigin(r *http.Request, explicitPublicURL string, trustProxyHops int) string {
 	if explicitPublicURL != "" {
 		return strings.TrimRight(explicitPublicURL, "/")
 	}
@@ -18,14 +19,19 @@ func ResolvePublicOrigin(r *http.Request, explicitPublicURL string) string {
 	if r.TLS != nil {
 		scheme = "https"
 	}
-	if fp := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))); fp == "https" || fp == "http" {
-		scheme = fp
+	host := ""
+	if isSafeAuthority(strings.TrimSpace(r.Host)) {
+		host = strings.TrimSpace(r.Host)
 	}
-	host := r.Host
-	if fh := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); fh != "" {
-		candidate := strings.TrimSpace(strings.Split(fh, ",")[0])
-		if isSafeAuthority(candidate) {
-			host = candidate
+	if trustProxyHops > 0 {
+		if fp := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))); fp == "https" || fp == "http" {
+			scheme = fp
+		}
+		if fh := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); fh != "" {
+			candidate := strings.TrimSpace(strings.Split(fh, ",")[0])
+			if isSafeAuthority(candidate) {
+				host = candidate
+			}
 		}
 	}
 	if host == "" {
@@ -38,11 +44,11 @@ func isSafeAuthority(authority string) bool {
 	if authority == "" || len(authority) > 255 {
 		return false
 	}
-	if strings.ContainsAny(authority, "/\\@ \r\n") {
+	if strings.ContainsAny(authority, "/\\@ \t\r\n") {
 		return false
 	}
 	u, err := url.Parse("https://" + authority)
-	return err == nil && u.Host != "" && u.User == nil && u.Path == ""
+	return err == nil && u.Host != "" && u.User == nil && u.Path == "" && u.RawQuery == "" && u.Fragment == ""
 }
 
 // BasePrefix returns "" for single/dynamic mode or "/t/<alias>" for allowlist mode.

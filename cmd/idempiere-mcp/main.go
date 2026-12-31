@@ -56,6 +56,9 @@ func main() {
 	}
 
 	// HTTP / Cloud Run mode
+	if cfg.PublicURL == "" {
+		logger.Warn("MCP_PUBLIC_URL is not set; OAuth discovery URLs will be derived from request Host headers (set MCP_PUBLIC_URL in production)")
+	}
 	if cfg.OAuthSecretEphemeral {
 		logger.Warn("MCP_OAUTH_SECRET not set; using ephemeral secret (dynamic clients and refresh tokens will reset on restart)")
 	}
@@ -81,14 +84,19 @@ func main() {
 
 	oauthHandler := oauth.NewHandler(cfg, resolver, st, crypto, logger)
 	mcpSrv := mcp.NewServer(false) // Never allow local file paths in HTTP mode
-	httpHandler := mcp.NewHTTPHandler(cfg, resolver, mcpSrv, oauthHandler, logger)
+	httpHandler := mcp.NewHTTPHandler(cfg, resolver, mcpSrv, oauthHandler, crypto, logger)
+
+	writeTimeout := cfg.HTTPTimeout + 15*time.Second
+	if writeTimeout < 60*time.Second {
+		writeTimeout = 60 * time.Second
+	}
 
 	httpServer := &http.Server{
 		Addr:              ":" + cfg.Port,
 		Handler:           httpHandler,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       60 * time.Second,
-		WriteTimeout:      120 * time.Second,
+		WriteTimeout:      writeTimeout,
 		IdleTimeout:       120 * time.Second,
 	}
 

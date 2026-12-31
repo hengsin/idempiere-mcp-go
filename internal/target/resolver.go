@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -37,6 +39,7 @@ type Resolver struct {
 	targets             map[string]string
 	allowDynamic        bool
 	allowInsecureHTTP   bool
+	allowedDynamicPorts []string
 	connectTimeout      time.Duration
 	requestTimeout      time.Duration
 	staticHTTPClient    *http.Client
@@ -69,12 +72,13 @@ func NewResolver(cfg *config.Config) *Resolver {
 	}
 
 	r := &Resolver{
-		singleURL:         normalizeURL(cfg.RestURL),
-		targets:           targets,
-		allowDynamic:      cfg.AllowDynamicTarget,
-		allowInsecureHTTP: cfg.AllowInsecureDynamicHTTP,
-		connectTimeout:    config.DefaultConnectTimeout,
-		requestTimeout:    timeout,
+		singleURL:           normalizeURL(cfg.RestURL),
+		targets:             targets,
+		allowDynamic:        cfg.AllowDynamicTarget,
+		allowInsecureHTTP:   cfg.AllowInsecureDynamicHTTP,
+		allowedDynamicPorts: append([]string(nil), cfg.AllowedDynamicPorts...),
+		connectTimeout:      config.DefaultConnectTimeout,
+		requestTimeout:      timeout,
 		staticHTTPClient: &http.Client{
 			Timeout:   timeout,
 			Transport: staticTransport,
@@ -126,12 +130,13 @@ func (r *Resolver) SingleURL() string {
 	return r.singleURL
 }
 
-// Aliases returns a sorted-free slice of configured allowlist aliases.
+// Aliases returns a slice of configured allowlist aliases.
 func (r *Resolver) Aliases() []string {
 	out := make([]string, 0, len(r.targets))
 	for k := range r.targets {
 		out = append(out, k)
 	}
+	slices.Sort(out)
 	return out
 }
 
@@ -157,7 +162,7 @@ func (r *Resolver) ResolveDynamic(rawURL string) (*Resolved, error) {
 	if !r.allowDynamic {
 		return nil, errors.New("dynamic target URLs are disabled on this server")
 	}
-	normalized, err := ValidateDynamicURL(rawURL, r.allowInsecureHTTP)
+	normalized, err := ValidateDynamicURLWithPorts(rawURL, r.allowInsecureHTTP, r.allowedDynamicPorts)
 	if err != nil {
 		return nil, err
 	}
@@ -193,6 +198,11 @@ func (r *Resolver) HTTPClient(res *Resolved) *http.Client {
 // DNS resolution and post-resolution IP blocking happen at connect time inside the SSRF-safe dialer
 // to prevent DNS rebinding attacks.
 func ValidateDynamicURL(raw string, allowInsecureHTTP bool) (string, error) {
+	return ValidateDynamicURLWithPorts(raw, allowInsecureHTTP, nil)
+}
+
+// ValidateDynamicURLWithPorts validates a dynamic target URL with an optional port allowlist.
+func ValidateDynamicURLWithPorts(raw string, allowInsecureHTTP bool, allowedPorts []string) (string, error) {
 	s := normalizeURL(raw)
 	if s == "" {
 		return "", errors.New("target URL is required")
@@ -222,9 +232,29 @@ func ValidateDynamicURL(raw string, allowInsecureHTTP bool) (string, error) {
 		return "", errors.New("target URL is missing host")
 	}
 
-	// Reject obvious local hostnames early (unless insecure dev HTTP is enabled).
-	lowerHost := strings.ToLower(host)
-	if !allowInsecureHTTP && (lowerHost == "localhost" || strings.HasSuffix(lowerHost, ".localhost") || strings.HasSuffix(lowerHost, ".internal")) {
+	// Validate port if explicitly supplied, and enforce optional port allowlist.
+	effectivePort := u.Port()
+	if effectivePort != "" {
+		pNum, err := strconv.Atoi(effectivePort)
+		if err != nil || pNum < 1 || pNum > 65535 {
+			return "", fmt.Errorf("invalid target port %q", effectivePort)
+		}
+	} else if scheme == "https" {
+		effectivePort = "443"
+	} else {
+		effectivePort = "80"
+	}
+	if len(allowedPorts) > 0 && !slices.Contains(allowedPorts, effectivePort) {
+		return "", fmt.Errorf("target port %s is not allowed", effectivePort)
+	}
+
+	// Reject obvious local/internal hostnames early (including trailing-dot FQDNs).
+	lowerHost := strings.TrimRight(strings.ToLower(host), ".")
+	if !allowInsecureHTTP && (lowerHost == "" ||
+		lowerHost == "localhost" ||
+		strings.HasSuffix(lowerHost, ".localhost") ||
+		strings.HasSuffix(lowerHost, ".internal") ||
+		strings.HasSuffix(lowerHost, ".local")) {
 		return "", fmt.Errorf("target host %q is not allowed", host)
 	}
 
@@ -281,9 +311,12 @@ var blockedPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("240.0.0.0/4"),     // Reserved
 	netip.MustParsePrefix("::/128"),          // Unspecified IPv6
 	netip.MustParsePrefix("::1/128"),         // Loopback IPv6
-	netip.MustParsePrefix("64:ff9b::/96"),    // NAT64 well-known prefix
+	netip.MustParsePrefix("64:ff9b::/96"),    // NAT64 well-known prefix (RFC 6052)
+	netip.MustParsePrefix("64:ff9b:1::/48"),  // NAT64 local-use prefix (RFC 8215)
 	netip.MustParsePrefix("100::/64"),        // Discard-only prefix
+	netip.MustParsePrefix("2001::/32"),       // Teredo tunneling (RFC 4380)
 	netip.MustParsePrefix("2001:db8::/32"),   // Documentation
+	netip.MustParsePrefix("2002::/16"),       // 6to4 tunneling (RFC 3056)
 	netip.MustParsePrefix("fc00::/7"),        // Unique local address
 	netip.MustParsePrefix("fe80::/10"),       // Link-local IPv6
 }
@@ -346,7 +379,7 @@ func CheckRedirectError(statusCode int) bool {
 	return statusCode >= 300 && statusCode < 400
 }
 
-// EnsureContext wraps a dial check helper for tests that want to validate resolved IPs.
+// ValidateResolvedIPs validates all DNS-resolved IPs for a host against IsBlockedAddr.
 func ValidateResolvedIPs(ctx context.Context, host string, resolver *net.Resolver) error {
 	ips, err := resolver.LookupNetIP(ctx, "ip", host)
 	if err != nil {

@@ -279,6 +279,266 @@ func TestEndToEndOAuth21Flow(t *testing.T) {
 	if refResp.AccessToken != "final-access-jwt-2" || refResp.RefreshToken == "" {
 		t.Fatalf("unexpected refresh response: %+v", refResp)
 	}
+
+	// 8. Refresh with wrong client_id must be rejected
+	wrongClientForm := url.Values{
+		"grant_type":    {"refresh_token"},
+		"refresh_token": {refResp.RefreshToken},
+		"client_id":     {"mcp1.wrong.client"},
+	}
+	wrongClientReq := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(wrongClientForm.Encode()))
+	wrongClientReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	wrongClientRec := httptest.NewRecorder()
+	h.HandleToken(wrongClientRec, wrongClientReq, "")
+	if wrongClientRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for mismatched client_id on refresh, got %d: %s", wrongClientRec.Code, wrongClientRec.Body.String())
+	}
+}
+
+func TestProxyTrustAndOriginResolution(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "http://mcp.local/mcp", nil)
+	req.RemoteAddr = "198.51.100.10:12345"
+	req.Header.Set("X-Forwarded-For", "203.0.113.9, 198.51.100.20")
+	req.Header.Set("X-Forwarded-Proto", "https")
+	req.Header.Set("X-Forwarded-Host", "spoofed.evil.example")
+
+	// With trustProxyHops == 0, ignore X-Forwarded-* headers completely
+	if got := ExtractClientIP(req, 0); got != "198.51.100.10" {
+		t.Fatalf("ExtractClientIP(hops=0) = %q, want 198.51.100.10", got)
+	}
+	if got := ResolvePublicOrigin(req, "", 0); got != "http://mcp.local" {
+		t.Fatalf("ResolvePublicOrigin(hops=0) = %q, want http://mcp.local", got)
+	}
+
+	// With trustProxyHops == 1 (e.g. Cloud Run), pick the right-most proxy-appended IP and honor X-Forwarded-*
+	if got := ExtractClientIP(req, 1); got != "198.51.100.20" {
+		t.Fatalf("ExtractClientIP(hops=1) = %q, want 198.51.100.20", got)
+	}
+	if got := ResolvePublicOrigin(req, "", 1); got != "https://spoofed.evil.example" {
+		t.Fatalf("ResolvePublicOrigin(hops=1) = %q, want https://spoofed.evil.example", got)
+	}
+	// Explicit PublicURL always wins
+	if got := ResolvePublicOrigin(req, "https://canonical.example.com", 1); got != "https://canonical.example.com" {
+		t.Fatalf("ResolvePublicOrigin(explicit) = %q", got)
+	}
+}
+
+func TestDynamicSealedAccessTokenRefreshRevokeAndResourceBinding(t *testing.T) {
+	var logoutCalled bool
+	restMux := http.NewServeMux()
+	restMux.HandleFunc("/api/v1/auth/tokens", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"token":   "pre-jwt",
+				"clients": []map[string]any{{"id": 11, "name": "GardenWorld"}},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"token":         "dyn-access-1",
+			"refresh_token": "dyn-refresh-1",
+			"clientId":      11,
+			"userId":        101,
+		})
+	})
+	restMux.HandleFunc("/api/v1/auth/roles", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"roles": []map[string]any{{"id": 102, "name": "Admin"}}})
+	})
+	restMux.HandleFunc("/api/v1/auth/organizations", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"organizations": []map[string]any{{"id": 11, "name": "HQ"}}})
+	})
+	restMux.HandleFunc("/api/v1/auth/warehouses", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"warehouses": []map[string]any{}})
+	})
+	restMux.HandleFunc("/api/v1/auth/language", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"AD_Language": "en_US"})
+	})
+	restMux.HandleFunc("/api/v1/auth/refresh", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"token":         "dyn-access-2",
+			"refresh_token": "dyn-refresh-2",
+		})
+	})
+	restMux.HandleFunc("/api/v1/auth/logout", func(w http.ResponseWriter, r *http.Request) {
+		logoutCalled = true
+		w.WriteHeader(http.StatusOK)
+	})
+	mockREST := httptest.NewServer(restMux)
+	defer mockREST.Close()
+
+	cfg := &config.Config{
+		AllowDynamicTarget:       true,
+		AllowInsecureDynamicHTTP: true, // dev test against httptest loopback
+		PublicURL:                "https://mcp.example.com",
+		OAuthSecret:              []byte("dynamic-oauth-test-secret-123456"),
+		AuthCodeTTL:              2 * time.Minute,
+		FlowTTL:                  10 * time.Minute,
+		CORSOrigin:               "*",
+	}
+	st := store.NewMemoryStore()
+	crypto, _ := NewCrypto(cfg.OAuthSecret, nil)
+	h := NewHandler(cfg, target.NewResolver(cfg), st, crypto, nil)
+
+	// Register client with multi-byte UTF-8 name > 128 runes to test rune-safe truncation
+	longName := strings.Repeat("é", 150)
+	reg, err := crypto.RegisterClient(map[string]any{
+		"client_name":   longName,
+		"redirect_uris": []any{"http://127.0.0.1:9999/cb"},
+	})
+	if err != nil {
+		t.Fatalf("RegisterClient: %v", err)
+	}
+	if len([]rune(reg.ClientName)) != maxClientNameLen {
+		t.Fatalf("expected %d runes, got %d", maxClientNameLen, len([]rune(reg.ClientName)))
+	}
+
+	// Start authorize WITHOUT ?target= (user enters target_url in login form) + RFC 8707 resource
+	verifier := "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOP"
+	challenge := SHA256Base64URL(verifier)
+	authzURL := "/oauth/authorize?response_type=code&client_id=" + url.QueryEscape(reg.ClientID) +
+		"&redirect_uri=" + url.QueryEscape("http://127.0.0.1:9999/cb") +
+		"&code_challenge=" + url.QueryEscape(challenge) +
+		"&code_challenge_method=S256&resource=" + url.QueryEscape("https://mcp.example.com/mcp")
+	authzReq := httptest.NewRequest(http.MethodGet, authzURL, nil)
+	authzRec := httptest.NewRecorder()
+	h.HandleAuthorize(authzRec, authzReq, "")
+	if authzRec.Code != http.StatusOK {
+		t.Fatalf("authorize status=%d body=%s", authzRec.Code, authzRec.Body.String())
+	}
+	cookies := authzRec.Result().Cookies()
+	if len(cookies) == 0 || !strings.HasPrefix(cookies[0].Name, secureFlowCookiePrefix+"_") {
+		t.Fatalf("expected __Host- cookie on https PublicURL, got %+v", cookies)
+	}
+
+	flowID := extractHiddenInput(t, authzRec.Body.String(), "flow_id")
+	csrf := extractHiddenInput(t, authzRec.Body.String(), "csrf_token")
+
+	// Reject plain (non-__Host-) cookie on HTTPS origin (cookie-tossing protection)
+	spoofReq := httptest.NewRequest(http.MethodPost, "/oauth/login/password", strings.NewReader(url.Values{
+		"flow_id": {flowID}, "csrf_token": {csrf}, "username": {"u"}, "password": {"p"}, "target_url": {mockREST.URL + "/api/v1"},
+	}.Encode()))
+	spoofReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	spoofReq.AddCookie(&http.Cookie{Name: strings.TrimPrefix(cookies[0].Name, "__Host-"), Value: cookies[0].Value})
+	spoofRec := httptest.NewRecorder()
+	h.HandleLoginPassword(spoofRec, spoofReq, "")
+	if spoofRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when non-__Host- cookie is presented on HTTPS origin, got %d", spoofRec.Code)
+	}
+
+	// Legitimate login with dynamic target_url entered in form
+	loginReq := httptest.NewRequest(http.MethodPost, "/oauth/login/password", strings.NewReader(url.Values{
+		"flow_id": {flowID}, "csrf_token": {csrf}, "username": {"GardenAdmin"}, "password": {"secret"}, "target_url": {mockREST.URL + "/api/v1"},
+	}.Encode()))
+	loginReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	loginReq.AddCookie(cookies[0])
+	loginRec := httptest.NewRecorder()
+	h.HandleLoginPassword(loginRec, loginReq, "")
+	if loginRec.Code != http.StatusOK {
+		t.Fatalf("dynamic login failed: status=%d body=%s", loginRec.Code, loginRec.Body.String())
+	}
+
+	// Approve consent
+	consentReq := httptest.NewRequest(http.MethodPost, "/oauth/consent", strings.NewReader(url.Values{
+		"flow_id": {flowID}, "csrf_token": {csrf}, "decision": {"approve"},
+		"ad_client_id": {"11"}, "ad_role_id": {"102"}, "ad_org_id": {"11"}, "ad_language": {"en_US"},
+	}.Encode()))
+	consentReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	consentReq.AddCookie(cookies[0])
+	consentRec := httptest.NewRecorder()
+	h.HandleConsent(consentRec, consentReq, "")
+	if consentRec.Code != http.StatusFound {
+		t.Fatalf("consent failed: status=%d body=%s", consentRec.Code, consentRec.Body.String())
+	}
+	loc, _ := url.Parse(consentRec.Header().Get("Location"))
+	code := loc.Query().Get("code")
+
+	// Token exchange with mismatched RFC 8707 resource must fail
+	badResReq := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(url.Values{
+		"grant_type": {"authorization_code"}, "code": {code}, "code_verifier": {verifier},
+		"redirect_uri": {"http://127.0.0.1:9999/cb"}, "client_id": {reg.ClientID},
+		"resource": {"https://other.example.com/mcp"},
+	}.Encode()))
+	badResReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	badResRec := httptest.NewRecorder()
+	h.HandleToken(badResRec, badResReq, "")
+	if badResRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on RFC 8707 resource mismatch, got %d", badResRec.Code)
+	}
+
+	// Re-create a fresh auth code record (since single-use consume ate the previous one on mismatch)
+	// and verify dynamic auth code mints an at1.* sealed access token
+	bundleBytes, _ := json.Marshal(IssuedTokenBundle{
+		AccessToken:      "dyn-access-1",
+		RESTRefreshToken: "dyn-refresh-1",
+		ClientID:         11,
+		UserID:           101,
+		ExpiresIn:        3600,
+	})
+	sealedToks, _ := crypto.SealSecret([]byte("authcode:fresh-code"), bundleBytes)
+	_ = st.SaveAuthCode(authzReq.Context(), &store.AuthCodeRecord{
+		Code:          "fresh-code",
+		ExpiresAt:     time.Now().Add(time.Minute),
+		ClientID:      reg.ClientID,
+		RedirectURI:   "http://127.0.0.1:9999/cb",
+		CodeChallenge: challenge,
+		Resource:      "https://mcp.example.com/mcp",
+		TargetBaseURL: mockREST.URL + "/api/v1",
+		TargetDynamic: true,
+		SealedTokens:  sealedToks,
+	})
+	tokReq := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(url.Values{
+		"grant_type": {"authorization_code"}, "code": {"fresh-code"}, "code_verifier": {verifier},
+		"redirect_uri": {"http://127.0.0.1:9999/cb"}, "client_id": {reg.ClientID},
+		"resource": {"https://mcp.example.com/mcp"},
+	}.Encode()))
+	tokReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	tokRec := httptest.NewRecorder()
+	h.HandleToken(tokRec, tokReq, "")
+	if tokRec.Code != http.StatusOK {
+		t.Fatalf("dynamic token exchange failed: %d %s", tokRec.Code, tokRec.Body.String())
+	}
+	var tokResp struct {
+		AccessToken  string `json:"access_token"`
+		RefreshToken string `json:"refresh_token"`
+	}
+	_ = json.Unmarshal(tokRec.Body.Bytes(), &tokResp)
+	if !IsSealedAccessToken(tokResp.AccessToken) {
+		t.Fatalf("expected dynamic access_token to be sealed (at1.*), got %q", tokResp.AccessToken)
+	}
+	openedAT, err := crypto.OpenAccessToken(tokResp.AccessToken)
+	if err != nil || openedAT.TargetBaseURL != mockREST.URL+"/api/v1" || openedAT.RESTAccessToken != "dyn-access-1" {
+		t.Fatalf("unexpected sealed access token payload: %+v err=%v", openedAT, err)
+	}
+
+	// Refresh in dynamic mode also returns a new sealed at1.* access token
+	refReq := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(url.Values{
+		"grant_type": {"refresh_token"}, "refresh_token": {tokResp.RefreshToken}, "client_id": {reg.ClientID},
+	}.Encode()))
+	refReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	refRec := httptest.NewRecorder()
+	h.HandleToken(refRec, refReq, "")
+	if refRec.Code != http.StatusOK {
+		t.Fatalf("dynamic refresh failed: %d %s", refRec.Code, refRec.Body.String())
+	}
+	var refResp struct {
+		AccessToken  string `json:"access_token"`
+		RefreshToken string `json:"refresh_token"`
+	}
+	_ = json.Unmarshal(refRec.Body.Bytes(), &refResp)
+	if !IsSealedAccessToken(refResp.AccessToken) {
+		t.Fatalf("expected refreshed dynamic access_token to be sealed (at1.*), got %q", refResp.AccessToken)
+	}
+
+	// Revoke rt1.* must exchange + call downstream /auth/logout
+	revReq := httptest.NewRequest(http.MethodPost, "/oauth/revoke", strings.NewReader(url.Values{
+		"token": {refResp.RefreshToken},
+	}.Encode()))
+	revReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	revRec := httptest.NewRecorder()
+	h.HandleRevoke(revRec, revReq, "")
+	if revRec.Code != http.StatusOK || !logoutCalled {
+		t.Fatalf("expected 200 and downstream logout on rt1.* revocation: code=%d logout=%v", revRec.Code, logoutCalled)
+	}
 }
 
 func extractHiddenInput(t *testing.T, html, name string) string {

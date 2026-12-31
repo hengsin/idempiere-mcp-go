@@ -2,8 +2,12 @@ package store
 
 import (
 	"context"
+	"errors"
 	"time"
 )
+
+// ErrStoreFull is returned when an in-memory state store reaches its safety capacity.
+var ErrStoreFull = errors.New("state store capacity exceeded")
 
 // ClientOption represents an accessible iDempiere tenant/client from POST /auth/tokens.
 type ClientOption struct {
@@ -56,6 +60,7 @@ type AuthCodeRecord struct {
 	Resource      string    `json:"resource,omitempty"`
 	TargetAlias   string    `json:"target_alias,omitempty"`
 	TargetBaseURL string    `json:"target_base_url"`
+	TargetDynamic bool      `json:"target_dynamic,omitempty"`
 
 	// AEAD-encrypted IssuedTokenBundle (access token, refresh token, clientId, userId, expiresIn)
 	SealedTokens string `json:"sealed_tokens"`

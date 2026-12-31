@@ -10,13 +10,17 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const (
 	HeaderLogMigrationScript     = "X-ID-LogMigrationScript"
 	HeaderAdempiereSys           = "X-ID-AdempiereSys"
 	HeaderMigrationScriptComment = "X-ID-MigrationScriptComment"
+	maxResponseBytes             = 32 << 20 // 32 MiB
 )
+
+var defaultHTTPClient = &http.Client{Timeout: 60 * time.Second}
 
 // APIError represents a non-2xx HTTP response from iDempiere REST.
 type APIError struct {
@@ -40,7 +44,7 @@ type Client struct {
 // NewClient constructs a REST client for the given base URL and HTTP client.
 func NewClient(baseURL string, httpClient *http.Client) *Client {
 	if httpClient == nil {
-		httpClient = http.DefaultClient
+		httpClient = defaultHTTPClient
 	}
 	return &Client{
 		BaseURL: strings.TrimRight(baseURL, "/"),
@@ -159,9 +163,12 @@ func (c *Client) doRaw(ctx context.Context, method, path string, body []byte, to
 	}
 	defer resp.Body.Close()
 
-	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20)) // 32 MiB cap
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
 		return nil, "", fmt.Errorf("read response: %w", err)
+	}
+	if len(respBody) > maxResponseBytes {
+		return nil, "", fmt.Errorf("response body exceeds maximum allowed size (%d bytes)", maxResponseBytes)
 	}
 
 	if resp.StatusCode >= 300 {

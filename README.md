@@ -23,7 +23,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the component breakdown, target resol
 | **Allowlist** | `MCP_TARGETS='{"prod":"https://erp.acme.com/api/v1","uat":"https://uat.acme.com/api/v1"}'` | `https://mcp.acme.com/t/prod/mcp`<br>`https://mcp.acme.com/t/uat/mcp` |
 | **Dynamic** (opt-in) | `MCP_ALLOW_DYNAMIC_TARGET=true` | `https://mcp.example.com/mcp?target=https://erp.example.com/api/v1` *(or entered on login page)* |
 
-In `dynamic` mode, outbound connections enforce HTTPS-only, disable redirects, bypass HTTP proxies, and block loopback, RFC 1918 private, link-local / cloud metadata (`169.254.169.254`), CGNAT, ULA, and IPv4-mapped IPv6 addresses at socket connect time (protecting against DNS rebinding and SSRF).
+In `dynamic` mode, outbound connections enforce HTTPS-only, optional port allowlisting (`MCP_DYNAMIC_ALLOWED_PORTS`), disable redirects, bypass HTTP proxies, and block loopback, RFC 1918 private, link-local / cloud metadata (`169.254.169.254`), CGNAT, ULA, NAT64, 6to4, Teredo, and IPv4-mapped IPv6 addresses at socket connect time (protecting against DNS rebinding and SSRF). OAuth 2.1 access tokens minted in dynamic mode are AES-256-GCM sealed (`at1.*`) to bind each token cryptographically to its validated target URL.
 
 ## Quick Start
 
@@ -57,7 +57,7 @@ IDEMPIERE_REST_TOKEN=<static-rest-token> \
 ./idempiere-mcp -transport stdio
 ```
 
-Logs are written strictly to `stderr`, keeping `stdout` clean for JSON-RPC. Local file paths (and `file://` URIs) for attachment/upload tools are enabled **only** in `stdio` mode; HTTP mode accepts only base64-encoded content (and rejects remote URL fetching).
+Logs are written strictly to `stderr`, keeping `stdout` clean for JSON-RPC. Local file paths (and `file://` URIs) for attachment/upload tools are enabled **only** in `stdio` mode (capped at 32 MiB); HTTP mode accepts only base64-encoded content (and rejects remote URL fetching).
 
 ## Deploy to Google Cloud Run
 
@@ -69,11 +69,11 @@ Logs are written strictly to `stderr`, keeping `stdout` clean for JSON-RPC. Loca
 gcloud run deploy idempiere-mcp \
   --source . \
   --allow-unauthenticated \
-  --set-env-vars "IDEMPIERE_REST_URL=https://erp.example.com/api/v1,MCP_STATE_STORE=firestore,FIRESTORE_PROJECT_ID=YOUR_PROJECT_ID" \
+  --set-env-vars "IDEMPIERE_REST_URL=https://erp.example.com/api/v1,MCP_TRUST_PROXY_HOPS=1,MCP_STATE_STORE=firestore,FIRESTORE_PROJECT_ID=YOUR_PROJECT_ID" \
   --set-secrets "MCP_OAUTH_SECRET=idempiere-mcp-oauth-secret:latest"
 ```
 
-*(For public multi-target deployments, omit `IDEMPIERE_REST_URL` and set `MCP_ALLOW_DYNAMIC_TARGET=true`.)*
+*(For public multi-target deployments, omit `IDEMPIERE_REST_URL` and set `MCP_ALLOW_DYNAMIC_TARGET=true`. Always set `MCP_PUBLIC_URL` once your Cloud Run URL or custom domain is known.)*
 
 ## Environment Variables
 
@@ -81,17 +81,19 @@ gcloud run deploy idempiere-mcp \
 |---|---|---|
 | `MCP_TRANSPORT` | `http` | `http` or `stdio` (also `-transport` flag) |
 | `PORT` | `8080` | Listen port in HTTP mode |
-| `MCP_PUBLIC_URL` | *(derived)* | Explicit public origin (`scheme://host[:port]`) for OAuth metadata behind reverse proxies |
+| `MCP_PUBLIC_URL` | *(derived)* | Explicit public origin (`scheme://host[:port]`) for OAuth metadata (recommended in production) |
+| `MCP_TRUST_PROXY_HOPS` | `0` | Number of trusted reverse-proxy hops in front of the server (set to `1` on Cloud Run so `X-Forwarded-For` / `X-Forwarded-*` are read safely) |
 | `IDEMPIERE_REST_URL` | — | Target base URL in `single` / `stdio` mode (e.g. `https://erp.example.com/api/v1`) |
 | `MCP_TARGETS` | — | JSON map of `alias -> baseURL` for `allowlist` mode |
 | `MCP_ALLOW_DYNAMIC_TARGET` | `false` | Opt-in SSRF-guarded dynamic `?target=https://...` mode |
+| `MCP_DYNAMIC_ALLOWED_PORTS` | *(any)* | Optional comma-separated allowed ports for dynamic targets (e.g. `443,8443`) |
 | `MCP_ALLOW_INSECURE_DYNAMIC_HTTP` | `false` | Dev-only: allows `http://` and local IPs in dynamic mode |
 | `IDEMPIERE_REST_TOKEN` | — | Bearer token for `stdio` mode |
-| `MCP_OAUTH_SECRET` | *(ephemeral)* | Secret used to derive DCR HMAC and AES-256-GCM refresh/flow keys (required with `firestore`) |
+| `MCP_OAUTH_SECRET` | *(ephemeral)* | Secret used to derive DCR HMAC and AES-256-GCM access/refresh/flow keys (required with `firestore`) |
 | `MCP_OAUTH_AUTH_CODE_TTL_SECONDS` | `120` | Single-use authorization code lifetime |
 | `MCP_OAUTH_FLOW_TTL_SECONDS` | `600` | Pending browser login/consent flow lifetime |
 | `MCP_OAUTH_ALLOWED_REDIRECT_SCHEMES` | — | Optional comma-separated native desktop URI schemes for OAuth redirects |
-| `MCP_STATE_STORE` | `memory` | `memory` (single-instance) or `firestore` (Cloud Run multi-instance) |
+| `MCP_STATE_STORE` | `memory` | `memory` (single-instance, bounded to 10k active flows/codes/buckets) or `firestore` (Cloud Run multi-instance) |
 | `FIRESTORE_PROJECT_ID` | `$GOOGLE_CLOUD_PROJECT` | GCP project ID for Firestore state store |
 | `FIRESTORE_DATABASE_ID` | `(default)` | Firestore database ID |
 | `FIRESTORE_COLLECTION` | `idempiere_mcp_oauth` | Firestore collection for ephemeral OAuth documents |

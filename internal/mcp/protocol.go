@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 )
@@ -110,4 +111,26 @@ type Property struct {
 type Resource struct {
 	URI  string `json:"uri"`
 	Name string `json:"name"`
+}
+
+func parseJSONRPCRequest(raw []byte) (*Request, *Response) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, newError(nil, ErrParseError, "Parse error: empty request body")
+	}
+	if trimmed[0] != '{' {
+		if json.Valid(trimmed) {
+			return nil, newError(nil, ErrInvalidRequest, "Invalid Request: JSON-RPC payload must be a JSON object")
+		}
+		return nil, newError(nil, ErrParseError, "Parse error: invalid JSON")
+	}
+	var req Request
+	if err := json.Unmarshal(trimmed, &req); err != nil {
+		var typeErr *json.UnmarshalTypeError
+		if errors.As(err, &typeErr) {
+			return nil, newError(nil, ErrInvalidRequest, "Invalid Request: "+err.Error())
+		}
+		return nil, newError(nil, ErrParseError, "Parse error: "+err.Error())
+	}
+	return &req, nil
 }

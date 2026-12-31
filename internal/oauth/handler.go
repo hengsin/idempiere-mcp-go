@@ -4,14 +4,15 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/hengsin/idempiere-mcp-go/internal/config"
@@ -23,7 +24,7 @@ import (
 const (
 	flowCookiePrefix       = "MCP_OAUTH_FLOW"
 	secureFlowCookiePrefix = "__Host-MCP_OAUTH_FLOW"
-	maxJSONBodyBytes       = 64 << 10
+	maxOAuthBodyBytes      = 64 << 10 // 64 KiB cap for JSON & form bodies
 )
 
 // IssuedTokenBundle is sealed inside AuthCodeRecord between /oauth/consent and /oauth/token.
@@ -74,6 +75,25 @@ func (h *Handler) setCORSHeaders(w http.ResponseWriter) {
 	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
 }
 
+// validateOptionalDynamicTarget validates ?target= before reflecting it into discovery metadata.
+func (h *Handler) validateOptionalDynamicTarget(alias, rawTarget string) (string, int, string) {
+	if alias != "" {
+		if _, err := h.resolver.ResolveByAlias(alias); err != nil {
+			return "", http.StatusNotFound, "unknown_target"
+		}
+		return "", 0, ""
+	}
+	t := strings.TrimSpace(rawTarget)
+	if t == "" {
+		return "", 0, ""
+	}
+	res, err := h.resolver.ResolveDynamic(t)
+	if err != nil {
+		return "", http.StatusBadRequest, "invalid_target"
+	}
+	return res.BaseURL, 0, ""
+}
+
 // HandleProtectedResourceMetadata serves RFC 9728 metadata.
 func (h *Handler) HandleProtectedResourceMetadata(w http.ResponseWriter, r *http.Request, alias string) {
 	if r.Method == http.MethodOptions {
@@ -84,15 +104,12 @@ func (h *Handler) HandleProtectedResourceMetadata(w http.ResponseWriter, r *http
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	origin := ResolvePublicOrigin(r, h.cfg.PublicURL)
-	dynamicTarget := strings.TrimSpace(r.URL.Query().Get("target"))
-	if alias != "" {
-		if _, err := h.resolver.ResolveByAlias(alias); err != nil {
-			writeJSON(w, http.StatusNotFound, map[string]string{"error": "unknown_target"})
-			return
-		}
-		dynamicTarget = ""
+	dynamicTarget, status, errCode := h.validateOptionalDynamicTarget(alias, r.URL.Query().Get("target"))
+	if status != 0 {
+		writeJSON(w, status, map[string]string{"error": errCode})
+		return
 	}
+	origin := ResolvePublicOrigin(r, h.cfg.PublicURL, h.cfg.TrustProxyHops)
 	h.setCORSHeaders(w)
 	writeJSON(w, http.StatusOK, BuildProtectedResourceMetadata(origin, alias, dynamicTarget))
 }
@@ -107,15 +124,12 @@ func (h *Handler) HandleAuthorizationServerMetadata(w http.ResponseWriter, r *ht
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	origin := ResolvePublicOrigin(r, h.cfg.PublicURL)
-	dynamicTarget := strings.TrimSpace(r.URL.Query().Get("target"))
-	if alias != "" {
-		if _, err := h.resolver.ResolveByAlias(alias); err != nil {
-			writeJSON(w, http.StatusNotFound, map[string]string{"error": "unknown_target"})
-			return
-		}
-		dynamicTarget = ""
+	dynamicTarget, status, errCode := h.validateOptionalDynamicTarget(alias, r.URL.Query().Get("target"))
+	if status != 0 {
+		writeJSON(w, status, map[string]string{"error": errCode})
+		return
 	}
+	origin := ResolvePublicOrigin(r, h.cfg.PublicURL, h.cfg.TrustProxyHops)
 	h.setCORSHeaders(w)
 	writeJSON(w, http.StatusOK, BuildAuthorizationServerMetadata(origin, alias, dynamicTarget))
 }
@@ -130,13 +144,19 @@ func (h *Handler) HandleRegister(w http.ResponseWriter, r *http.Request, alias s
 		writeOAuthError(w, http.StatusMethodNotAllowed, "invalid_request", "POST required")
 		return
 	}
-	if !h.store.AllowRequest("dcr:"+clientIP(r), 30, time.Minute) {
+	if !h.store.AllowRequest("dcr:"+h.clientIP(r), 30, time.Minute) {
 		writeOAuthError(w, http.StatusTooManyRequests, "too_many_requests", "Rate limit exceeded")
 		return
 	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, maxOAuthBodyBytes)
 	var body map[string]any
-	if err := json.NewDecoder(io.LimitReader(r.Body, maxJSONBodyBytes)).Decode(&body); err != nil {
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeOAuthError(w, http.StatusRequestEntityTooLarge, "invalid_client_metadata", "Request body too large")
+			return
+		}
 		writeOAuthError(w, http.StatusBadRequest, "invalid_client_metadata", "Invalid JSON payload")
 		return
 	}
@@ -162,6 +182,10 @@ func (h *Handler) HandleRegister(w http.ResponseWriter, r *http.Request, alias s
 func (h *Handler) HandleAuthorize(w http.ResponseWriter, r *http.Request, alias string) {
 	if r.Method != http.MethodGet {
 		renderErrorPage(w, http.StatusMethodNotAllowed, "Method Not Allowed", "Use GET for /oauth/authorize.")
+		return
+	}
+	if !h.store.AllowRequest("authz:"+h.clientIP(r), 60, time.Minute) {
+		renderErrorPage(w, http.StatusTooManyRequests, "Too Many Requests", "Please wait before starting another authorization request.")
 		return
 	}
 	q := r.URL.Query()
@@ -190,8 +214,8 @@ func (h *Handler) HandleAuthorize(w http.ResponseWriter, r *http.Request, alias 
 		redirectWithError(w, r, redirectURI, "unsupported_response_type", "Only response_type=code is supported", state)
 		return
 	}
-	if codeChallenge == "" || !strings.EqualFold(challengeMethod, "S256") {
-		redirectWithError(w, r, redirectURI, "invalid_request", "PKCE S256 code_challenge is required", state)
+	if !strings.EqualFold(challengeMethod, "S256") || !IsValidPKCES256Challenge(codeChallenge) {
+		redirectWithError(w, r, redirectURI, "invalid_request", "A valid PKCE S256 code_challenge is required", state)
 		return
 	}
 
@@ -265,7 +289,11 @@ func (h *Handler) HandleAuthorize(w http.ResponseWriter, r *http.Request, alias 
 	}
 	if err := h.store.SaveFlow(r.Context(), flow); err != nil {
 		h.logger.Error("failed to save OAuth flow", "err", err)
-		renderErrorPage(w, http.StatusInternalServerError, "Server Error", "Failed to store authorization session.")
+		status := http.StatusInternalServerError
+		if errors.Is(err, store.ErrStoreFull) {
+			status = http.StatusServiceUnavailable
+		}
+		renderErrorPage(w, status, "Server Busy", "Failed to store authorization session. Please retry shortly.")
 		return
 	}
 
@@ -279,11 +307,11 @@ func (h *Handler) HandleLoginPassword(w http.ResponseWriter, r *http.Request, al
 		renderErrorPage(w, http.StatusMethodNotAllowed, "Method Not Allowed", "Use POST.")
 		return
 	}
-	if !h.store.AllowRequest("login:"+clientIP(r), 20, time.Minute) {
+	if !h.store.AllowRequest("login:"+h.clientIP(r), 20, time.Minute) {
 		renderErrorPage(w, http.StatusTooManyRequests, "Too Many Requests", "Please wait before trying again.")
 		return
 	}
-	if err := r.ParseForm(); err != nil {
+	if !parseBoundedForm(w, r) {
 		renderErrorPage(w, http.StatusBadRequest, "Invalid Request", "Failed to parse form submission.")
 		return
 	}
@@ -318,7 +346,7 @@ func (h *Handler) HandleLoginPassword(w http.ResponseWriter, r *http.Request, al
 	authResp, err := rc.Authenticate(r.Context(), username, password)
 	if err != nil {
 		h.logger.Warn("iDempiere REST password login failed", "target", flow.TargetBaseURL, "err", err)
-		renderLoginPage(w, flow, prefix, flow.TargetAlias == "" && h.resolver.AllowDynamic() && flow.TargetDynamic && askTarget,
+		renderLoginPage(w, flow, prefix, askTarget,
 			"Invalid credentials or unable to reach iDempiere REST server.")
 		return
 	}
@@ -382,7 +410,7 @@ func (h *Handler) HandleConsent(w http.ResponseWriter, r *http.Request, alias st
 		renderErrorPage(w, http.StatusMethodNotAllowed, "Method Not Allowed", "Use POST.")
 		return
 	}
-	if err := r.ParseForm(); err != nil {
+	if !parseBoundedForm(w, r) {
 		renderErrorPage(w, http.StatusBadRequest, "Invalid Request", "Failed to parse form submission.")
 		return
 	}
@@ -457,12 +485,14 @@ func (h *Handler) HandleConsent(w http.ResponseWriter, r *http.Request, alias st
 	}
 	code, err := RandomToken(32)
 	if err != nil {
+		_ = rc.Logout(r.Context(), tokenResp.Token)
 		renderErrorPage(w, http.StatusInternalServerError, "Server Error", "Failed to generate authorization code.")
 		return
 	}
 	bundleBytes, _ := json.Marshal(bundle)
 	sealedTokens, err := h.crypto.SealSecret([]byte("authcode:"+code), bundleBytes)
 	if err != nil {
+		_ = rc.Logout(r.Context(), tokenResp.Token)
 		renderErrorPage(w, http.StatusInternalServerError, "Server Error", "Failed to secure authorization code.")
 		return
 	}
@@ -476,11 +506,17 @@ func (h *Handler) HandleConsent(w http.ResponseWriter, r *http.Request, alias st
 		Resource:      flow.Resource,
 		TargetAlias:   flow.TargetAlias,
 		TargetBaseURL: flow.TargetBaseURL,
+		TargetDynamic: flow.TargetDynamic,
 		SealedTokens:  sealedTokens,
 	}
 	if err := h.store.SaveAuthCode(r.Context(), rec); err != nil {
 		h.logger.Error("failed to save auth code", "err", err)
-		renderErrorPage(w, http.StatusInternalServerError, "Server Error", "Failed to save authorization code.")
+		_ = rc.Logout(r.Context(), tokenResp.Token)
+		status := http.StatusInternalServerError
+		if errors.Is(err, store.ErrStoreFull) {
+			status = http.StatusServiceUnavailable
+		}
+		renderErrorPage(w, status, "Server Error", "Failed to save authorization code.")
 		return
 	}
 
@@ -507,12 +543,12 @@ func (h *Handler) HandleToken(w http.ResponseWriter, r *http.Request, alias stri
 		writeOAuthError(w, http.StatusMethodNotAllowed, "invalid_request", "POST required")
 		return
 	}
-	if !h.store.AllowRequest("token:"+clientIP(r), 60, time.Minute) {
+	if !h.store.AllowRequest("token:"+h.clientIP(r), 60, time.Minute) {
 		writeOAuthError(w, http.StatusTooManyRequests, "too_many_requests", "Rate limit exceeded")
 		return
 	}
-	if err := r.ParseForm(); err != nil {
-		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "Invalid form payload")
+	if !parseBoundedForm(w, r) {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "Invalid or oversized form payload")
 		return
 	}
 
@@ -532,6 +568,7 @@ func (h *Handler) handleAuthCodeGrant(w http.ResponseWriter, r *http.Request, al
 	codeVerifier := strings.TrimSpace(r.FormValue("code_verifier"))
 	redirectURI := strings.TrimSpace(r.FormValue("redirect_uri"))
 	clientID := resolveTokenClientID(r)
+	reqResource := strings.TrimSpace(r.FormValue("resource"))
 
 	if code == "" || codeVerifier == "" || redirectURI == "" || clientID == "" {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "code, code_verifier, redirect_uri, and client_id are required")
@@ -552,6 +589,10 @@ func (h *Handler) handleAuthCodeGrant(w http.ResponseWriter, r *http.Request, al
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "Client or redirect_uri mismatch")
 		return
 	}
+	if rec.Resource != "" && reqResource != "" && !ConstantTimeEquals(rec.Resource, reqResource) {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "Resource mismatch")
+		return
+	}
 	if !VerifyPKCES256(codeVerifier, rec.CodeChallenge) {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "PKCE verification failed")
 		return
@@ -568,19 +609,35 @@ func (h *Handler) handleAuthCodeGrant(w http.ResponseWriter, r *http.Request, al
 		return
 	}
 
+	issuedAccess := bundle.AccessToken
+	if rec.TargetDynamic {
+		// Seal dynamic access tokens so both `/mcp` (form-selected target) and `/mcp?target=...`
+		// bind the bearer token cryptographically to the authenticated target server.
+		sealedAccess, err := h.crypto.SealAccessToken(&SealedAccessPayload{
+			TargetBaseURL:   rec.TargetBaseURL,
+			RESTAccessToken: bundle.AccessToken,
+			MCPClientID:     rec.ClientID,
+		})
+		if err != nil {
+			writeOAuthError(w, http.StatusInternalServerError, "server_error", "Failed to seal access token")
+			return
+		}
+		issuedAccess = sealedAccess
+	}
+
 	resp := map[string]any{
-		"access_token": bundle.AccessToken,
+		"access_token": issuedAccess,
 		"token_type":   "Bearer",
 		"expires_in":   bundle.ExpiresIn,
 		"scope":        ScopeIDempiere,
 	}
 	if bundle.RESTRefreshToken != "" {
-		isDynamic := rec.TargetAlias == "" && h.resolver.AllowDynamic() && rec.TargetBaseURL != h.resolver.SingleURL()
 		sealedRT, err := h.crypto.SealRefreshToken(&SealedRefreshPayload{
 			TargetAlias:      rec.TargetAlias,
 			TargetBaseURL:    rec.TargetBaseURL,
-			TargetDynamic:    isDynamic,
+			TargetDynamic:    rec.TargetDynamic,
 			RESTRefreshToken: bundle.RESTRefreshToken,
+			MCPClientID:      rec.ClientID,
 			ClientID:         bundle.ClientID,
 			UserID:           bundle.UserID,
 		})
@@ -610,17 +667,14 @@ func (h *Handler) handleRefreshGrant(w http.ResponseWriter, r *http.Request, ali
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "Refresh token does not match target")
 		return
 	}
-
-	var res *target.Resolved
-	if payload.TargetAlias != "" {
-		res, err = h.resolver.ResolveByAlias(payload.TargetAlias)
-	} else if payload.TargetDynamic {
-		res, err = h.resolver.ResolveDynamic(payload.TargetBaseURL)
-	} else if h.resolver.HasSingle() {
-		res, err = h.resolver.ResolveSingle()
-	} else {
-		err = fmt.Errorf("target unavailable")
+	if reqClientID := resolveTokenClientID(r); reqClientID != "" && payload.MCPClientID != "" {
+		if !ConstantTimeEquals(payload.MCPClientID, reqClientID) {
+			writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "Refresh token client_id mismatch")
+			return
+		}
 	}
+
+	res, err := h.resolveForSealedTarget(payload.TargetAlias, payload.TargetBaseURL, payload.TargetDynamic)
 	if err != nil {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "Target backend is no longer allowed")
 		return
@@ -633,8 +687,22 @@ func (h *Handler) handleRefreshGrant(w http.ResponseWriter, r *http.Request, ali
 		return
 	}
 
+	issuedAccess := refreshed.Token
+	if payload.TargetDynamic {
+		sealedAccess, err := h.crypto.SealAccessToken(&SealedAccessPayload{
+			TargetBaseURL:   res.BaseURL,
+			RESTAccessToken: refreshed.Token,
+			MCPClientID:     payload.MCPClientID,
+		})
+		if err != nil {
+			writeOAuthError(w, http.StatusInternalServerError, "server_error", "Failed to seal refreshed access token")
+			return
+		}
+		issuedAccess = sealedAccess
+	}
+
 	resp := map[string]any{
-		"access_token": refreshed.Token,
+		"access_token": issuedAccess,
 		"token_type":   "Bearer",
 		"expires_in":   ExtractExpiresInSeconds(refreshed.Token),
 		"scope":        ScopeIDempiere,
@@ -645,6 +713,7 @@ func (h *Handler) handleRefreshGrant(w http.ResponseWriter, r *http.Request, ali
 			TargetBaseURL:    res.BaseURL,
 			TargetDynamic:    payload.TargetDynamic,
 			RESTRefreshToken: refreshed.RefreshToken,
+			MCPClientID:      payload.MCPClientID,
 			ClientID:         payload.ClientID,
 			UserID:           payload.UserID,
 		})
@@ -666,18 +735,63 @@ func (h *Handler) HandleRevoke(w http.ResponseWriter, r *http.Request, alias str
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	_ = r.ParseForm()
+	if !h.store.AllowRequest("revoke:"+h.clientIP(r), 30, time.Minute) {
+		writeOAuthError(w, http.StatusTooManyRequests, "too_many_requests", "Rate limit exceeded")
+		return
+	}
+	if !parseBoundedForm(w, r) {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "Invalid or oversized form payload")
+		return
+	}
+
 	tok := strings.TrimSpace(r.FormValue("token"))
-	if tok != "" && !IsSealedRefreshToken(tok) {
-		dynamicTarget := strings.TrimSpace(r.URL.Query().Get("target"))
-		if res, err := h.resolver.ResolveFromParams(alias, dynamicTarget); err == nil {
-			rc := rest.NewClient(res.BaseURL, h.resolver.HTTPClient(res))
-			_ = rc.Logout(r.Context(), tok)
+	if tok != "" {
+		switch {
+		case IsSealedAccessToken(tok):
+			if p, err := h.crypto.OpenAccessToken(tok); err == nil && alias == "" {
+				if res, err := h.resolver.ResolveDynamic(p.TargetBaseURL); err == nil {
+					rc := rest.NewClient(res.BaseURL, h.resolver.HTTPClient(res))
+					_ = rc.Logout(r.Context(), p.RESTAccessToken)
+				}
+			}
+		case IsSealedRefreshToken(tok):
+			if p, err := h.crypto.OpenRefreshToken(tok); err == nil && p.TargetAlias == alias {
+				if res, err := h.resolveForSealedTarget(p.TargetAlias, p.TargetBaseURL, p.TargetDynamic); err == nil {
+					rc := rest.NewClient(res.BaseURL, h.resolver.HTTPClient(res))
+					// iDempiere REST /auth/logout expects an access token; rotate once and immediately logout
+					// to terminate the AD_Session and invalidate the refresh token chain.
+					if refreshed, err := rc.Refresh(r.Context(), p.RESTRefreshToken, p.ClientID, p.UserID); err == nil && refreshed.Token != "" {
+						_ = rc.Logout(r.Context(), refreshed.Token)
+					}
+				}
+			}
+		default:
+			// Raw JWT revocation: only forward against configured single/allowlist targets (avoid unauthenticated dynamic amplification).
+			if alias != "" || h.resolver.HasSingle() {
+				if res, err := h.resolver.ResolveFromParams(alias, ""); err == nil {
+					rc := rest.NewClient(res.BaseURL, h.resolver.HTTPClient(res))
+					_ = rc.Logout(r.Context(), tok)
+				}
+			}
 		}
 	}
+
 	// RFC 7009: always return 200 OK even for unknown/invalid tokens.
 	h.setCORSHeaders(w)
 	w.WriteHeader(http.StatusOK)
+}
+
+func (h *Handler) resolveForSealedTarget(alias, baseURL string, isDynamic bool) (*target.Resolved, error) {
+	if alias != "" {
+		return h.resolver.ResolveByAlias(alias)
+	}
+	if isDynamic {
+		return h.resolver.ResolveDynamic(baseURL)
+	}
+	if h.resolver.HasSingle() {
+		return h.resolver.ResolveSingle()
+	}
+	return nil, errors.New("target unavailable")
 }
 
 // --- Internal helpers ---
@@ -700,9 +814,24 @@ func (h *Handler) fetchContextOptions(ctx context.Context, rc *rest.Client, preA
 		return out
 	}
 
+	// Fetch client default language concurrently with Roles -> Organizations -> Warehouses.
+	var (
+		wg          sync.WaitGroup
+		defaultLang string
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if lang, err := rc.GetClientLanguage(ctx, preAuth, selClient); err == nil {
+			defaultLang = lang
+		}
+	}()
+
 	roles, err := rc.GetRoles(ctx, preAuth, selClient)
 	if err != nil {
 		h.logger.Warn("fetch roles failed", "err", err)
+		wg.Wait()
+		out.DefaultLanguage = defaultLang
 		return out
 	}
 	out.Roles = roles
@@ -724,13 +853,14 @@ func (h *Handler) fetchContextOptions(ctx context.Context, rc *rest.Client, preA
 			h.logger.Warn("fetch warehouses failed", "err", err)
 		} else {
 			out.Warehouses = whs
-			out.SelectedWarehouseID = pickOptionID(whs, 0)
+			if len(whs) > 0 {
+				out.SelectedWarehouseID = pickOptionID(whs, 0)
+			}
 		}
 	}
 
-	if lang, err := rc.GetClientLanguage(ctx, preAuth, selClient); err == nil {
-		out.DefaultLanguage = lang
-	}
+	wg.Wait()
+	out.DefaultLanguage = defaultLang
 	return out
 }
 
@@ -744,7 +874,7 @@ func (h *Handler) renderConsentForFlow(w http.ResponseWriter, ctx context.Contex
 		clients = append(clients, rest.Option{ID: c.ID, Name: c.Name})
 	}
 	selWh := opts.SelectedWarehouseID
-	if reqWh > 0 {
+	if reqWh > 0 && len(opts.Warehouses) > 0 {
 		selWh = pickOptionID(opts.Warehouses, reqWh)
 	}
 	selLang := reqLang
@@ -801,7 +931,7 @@ func (h *Handler) isHTTPS(r *http.Request) bool {
 	if r.TLS != nil {
 		return true
 	}
-	if strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+	if h.cfg.TrustProxyHops > 0 && strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
 		return true
 	}
 	return strings.HasPrefix(h.cfg.PublicURL, "https://")
@@ -822,22 +952,16 @@ func (h *Handler) verifyFlowCookie(r *http.Request, flow *store.PendingAuthFlow)
 	if flow == nil || flow.BrowserCookieHash == "" {
 		return false
 	}
-	var names []string
-	if len(flow.FlowID) >= 8 {
-		names = []string{
-			flowCookiePrefix + "_" + flow.FlowID[:8],
-			secureFlowCookiePrefix + "_" + flow.FlowID[:8],
-			flowCookiePrefix,
-			secureFlowCookiePrefix,
-		}
-	} else {
-		names = []string{flowCookiePrefix, secureFlowCookiePrefix}
+	// On HTTPS, strictly require the __Host- cookie prefix to prevent subdomain cookie tossing.
+	expectedName := h.flowCookieName(r, flow.FlowID)
+	fallbackName := flowCookiePrefix
+	if h.isHTTPS(r) {
+		fallbackName = secureFlowCookiePrefix
 	}
 	for _, c := range r.Cookies() {
-		for _, want := range names {
-			if c.Name == want && ConstantTimeEquals(flow.BrowserCookieHash, SHA256Base64URL(c.Value)) {
-				return true
-			}
+		if (c.Name == expectedName || c.Name == fallbackName) &&
+			ConstantTimeEquals(flow.BrowserCookieHash, SHA256Base64URL(c.Value)) {
+			return true
 		}
 	}
 	return false
@@ -865,6 +989,11 @@ func (h *Handler) clearFlowCookie(w http.ResponseWriter, r *http.Request, flowID
 		Secure:   h.isHTTPS(r),
 		SameSite: http.SameSiteLaxMode,
 	})
+}
+
+func parseBoundedForm(w http.ResponseWriter, r *http.Request) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, maxOAuthBodyBytes)
+	return r.ParseForm() == nil
 }
 
 func resolveTokenClientID(r *http.Request) string {
@@ -906,7 +1035,9 @@ func redirectWithError(w http.ResponseWriter, r *http.Request, redirectURI, errC
 func writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json; charset=UTF-8")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(payload)
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(payload)
 }
 
 func writeOAuthError(w http.ResponseWriter, status int, code, description string) {
@@ -949,11 +1080,23 @@ func parseIntParam(s string, fallback int) int {
 	return n
 }
 
-func clientIP(r *http.Request) string {
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		first := strings.TrimSpace(strings.Split(xff, ",")[0])
-		if first != "" {
-			return first
+func (h *Handler) clientIP(r *http.Request) string {
+	return ExtractClientIP(r, h.cfg.TrustProxyHops)
+}
+
+// ExtractClientIP extracts the client IP safely. X-Forwarded-For is ignored when trustProxyHops <= 0;
+// when trustProxyHops > 0, the IP appended by the trusted proxy hops from the right is selected.
+func ExtractClientIP(r *http.Request, trustProxyHops int) string {
+	if trustProxyHops > 0 {
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			parts := strings.Split(xff, ",")
+			idx := len(parts) - trustProxyHops
+			if idx < 0 {
+				idx = 0
+			}
+			if ip := strings.TrimSpace(parts[idx]); ip != "" {
+				return ip
+			}
 		}
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)

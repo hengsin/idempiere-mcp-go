@@ -1,11 +1,11 @@
 package mcp
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"net/url"
+	"strings"
 
 	"github.com/hengsin/idempiere-mcp-go/internal/rest"
 )
@@ -38,17 +38,12 @@ func readResource(ctx context.Context, uri, token string, client *rest.Client) (
 var ErrResourceNotFound = errors.New("resource not found")
 
 func wrapResourceContent(uri string, raw json.RawMessage) map[string]any {
-	var pretty bytes.Buffer
-	if err := json.Indent(&pretty, raw, "", "  "); err != nil {
-		pretty.Reset()
-		pretty.Write(raw)
-	}
 	return map[string]any{
 		"contents": []map[string]any{
 			{
 				"uri":      uri,
 				"mimeType": "application/json",
-				"text":     pretty.String(),
+				"text":     strings.TrimSpace(string(raw)),
 			},
 		},
 		"ttlMs":      int64(300000),

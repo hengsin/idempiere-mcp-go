@@ -8,7 +8,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -42,21 +44,43 @@ func NewFirestoreStore(projectID, databaseID, collection string) *FirestoreStore
 	if collection == "" {
 		collection = "idempiere_mcp_oauth"
 	}
+	transport := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   10 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		MaxIdleConns:          64,
+		MaxIdleConnsPerHost:   32,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
 	return &FirestoreStore{
 		projectID:  projectID,
 		databaseID: databaseID,
 		collection: collection,
 		baseURL:    "https://firestore.googleapis.com/v1",
-		httpClient: &http.Client{Timeout: 15 * time.Second},
-		limiter:    NewMemoryStore(),
+		httpClient: &http.Client{
+			Timeout:   15 * time.Second,
+			Transport: transport,
+		},
+		limiter: NewMemoryStore(),
 	}
+}
+
+func (f *FirestoreStore) dbRootPath() string {
+	return fmt.Sprintf("projects/%s/databases/%s/documents",
+		url.PathEscape(f.projectID),
+		url.PathEscape(f.databaseID),
+	)
 }
 
 func (f *FirestoreStore) docResourcePath(kind, id string) string {
 	// Hash raw tokens/codes before using them as Firestore document IDs.
 	sum := sha256.Sum256([]byte(kind + ":" + id))
 	docID := kind + "_" + hex.EncodeToString(sum[:])
-	return fmt.Sprintf("projects/%s/databases/%s/documents/%s/%s", f.projectID, f.databaseID, f.collection, docID)
+	return fmt.Sprintf("%s/%s/%s", f.dbRootPath(), url.PathEscape(f.collection), docID)
 }
 
 func (f *FirestoreStore) SaveFlow(ctx context.Context, flow *PendingAuthFlow) error {
@@ -108,11 +132,11 @@ func (f *FirestoreStore) ConsumeAuthCode(ctx context.Context, code string) (*Aut
 	if code == "" {
 		return nil, nil
 	}
-	token, err := f.accessToken(ctx)
+	token, err := f.accessToken()
 	if err != nil {
 		return nil, err
 	}
-	dbRoot := fmt.Sprintf("%s/projects/%s/databases/%s/documents", f.baseURL, f.projectID, f.databaseID)
+	dbRoot := f.baseURL + "/" + f.dbRootPath()
 	docPath := f.docResourcePath("code", code)
 
 	// 1. Begin read/write transaction
@@ -131,24 +155,30 @@ func (f *FirestoreStore) ConsumeAuthCode(ctx context.Context, code string) (*Aut
 		return nil, fmt.Errorf("firestore beginTransaction missing transaction id")
 	}
 
-	// 2. Get document inside the transaction
-	getURL := fmt.Sprintf("%s/%s?transaction=%s", f.baseURL, docPath, txOut.Transaction)
+	committed := false
+	defer func() {
+		if !committed {
+			rbCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			f.rollbackBestEffort(rbCtx, dbRoot, token, txOut.Transaction)
+		}
+	}()
+
+	// 2. Get document inside the transaction (URL-escape base64 transaction token!)
+	getURL := fmt.Sprintf("%s/%s?transaction=%s", f.baseURL, docPath, url.QueryEscape(txOut.Transaction))
 	docBytes, status, err := f.do(ctx, http.MethodGet, getURL, token, nil)
 	if err != nil {
 		return nil, err
 	}
 	if status == http.StatusNotFound {
-		f.rollbackBestEffort(ctx, dbRoot, token, txOut.Transaction)
 		return nil, nil
 	}
 	if status < 200 || status >= 300 {
-		f.rollbackBestEffort(ctx, dbRoot, token, txOut.Transaction)
 		return nil, fmt.Errorf("firestore get failed: HTTP %d: %s", status, string(docBytes))
 	}
 
 	var doc firestoreDoc
 	if err := json.Unmarshal(docBytes, &doc); err != nil {
-		f.rollbackBestEffort(ctx, dbRoot, token, txOut.Transaction)
 		return nil, fmt.Errorf("decode firestore document: %w", err)
 	}
 
@@ -169,12 +199,16 @@ func (f *FirestoreStore) ConsumeAuthCode(ctx context.Context, code string) (*Aut
 	if err != nil {
 		return nil, err
 	}
-	if status == http.StatusPreconditionFailed || status == http.StatusConflict {
-		return nil, nil
+	// Firestore REST maps gRPC FAILED_PRECONDITION -> 400 and ABORTED -> 409 (plus 412 for HTTP proxies).
+	if status == http.StatusBadRequest || status == http.StatusConflict || status == http.StatusPreconditionFailed {
+		if isFirestoreContentionError(status, commitResp) {
+			return nil, nil
+		}
 	}
 	if status < 200 || status >= 300 {
 		return nil, fmt.Errorf("firestore commit failed: HTTP %d: %s", status, string(commitResp))
 	}
+	committed = true
 
 	raw := doc.Fields.Payload.StringValue
 	if raw == "" {
@@ -188,6 +222,21 @@ func (f *FirestoreStore) ConsumeAuthCode(ctx context.Context, code string) (*Aut
 		return nil, nil
 	}
 	return &rec, nil
+}
+
+func isFirestoreContentionError(status int, body []byte) bool {
+	if status == http.StatusConflict || status == http.StatusPreconditionFailed {
+		return true
+	}
+	var errResp struct {
+		Error struct {
+			Status string `json:"status"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(body, &errResp); err == nil {
+		return errResp.Error.Status == "FAILED_PRECONDITION" || errResp.Error.Status == "ABORTED"
+	}
+	return false
 }
 
 func (f *FirestoreStore) AllowRequest(key string, maxRequests int, window time.Duration) bool {
@@ -208,7 +257,7 @@ type firestoreDoc struct {
 }
 
 func (f *FirestoreStore) putDoc(ctx context.Context, kind, id, payload string, expiresAt time.Time) error {
-	token, err := f.accessToken(ctx)
+	token, err := f.accessToken()
 	if err != nil {
 		return err
 	}
@@ -237,7 +286,7 @@ func (f *FirestoreStore) putDoc(ctx context.Context, kind, id, payload string, e
 }
 
 func (f *FirestoreStore) getDoc(ctx context.Context, kind, id string) (string, bool, error) {
-	token, err := f.accessToken(ctx)
+	token, err := f.accessToken()
 	if err != nil {
 		return "", false, err
 	}
@@ -260,7 +309,7 @@ func (f *FirestoreStore) getDoc(ctx context.Context, kind, id string) (string, b
 }
 
 func (f *FirestoreStore) deleteDoc(ctx context.Context, kind, id string) error {
-	token, err := f.accessToken(ctx)
+	token, err := f.accessToken()
 	if err != nil {
 		return err
 	}
@@ -308,7 +357,7 @@ func (f *FirestoreStore) do(ctx context.Context, method, rawURL, token string, b
 	return data, resp.StatusCode, nil
 }
 
-func (f *FirestoreStore) accessToken(ctx context.Context) (string, error) {
+func (f *FirestoreStore) accessToken() (string, error) {
 	// Allow explicit bearer override for local testing or custom environments.
 	if envTok := strings.TrimSpace(os.Getenv("GOOGLE_OAUTH_ACCESS_TOKEN")); envTok != "" {
 		return envTok, nil
@@ -321,7 +370,11 @@ func (f *FirestoreStore) accessToken(ctx context.Context) (string, error) {
 		return f.cachedToken, nil
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, defaultMetadataTokenURL, nil)
+	// Use a detached short timeout so one cancelled caller doesn't fail concurrent waiters.
+	metaCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(metaCtx, http.MethodGet, defaultMetadataTokenURL, nil)
 	if err != nil {
 		return "", err
 	}

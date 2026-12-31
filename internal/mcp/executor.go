@@ -23,14 +23,21 @@ func buildToolHandlers() map[string]toolFunc {
 				return nil, err
 			}
 			limit := argInt(args, "limit", 10)
-			offset := argInt(args, "offset", 0)
-			q := url.Values{}
-			q.Set("$top", strconv.Itoa(limit))
-			q.Set("$skip", strconv.Itoa(offset))
-			if f := argString(args, "filter"); f != "" {
-				q.Set("$filter", f)
+			if limit < 0 {
+				limit = 10
 			}
-			return callJSONGet(ctx, c, "/models/"+escapePath(model)+"?"+q.Encode(), token)
+			offset := argInt(args, "offset", 0)
+			if offset < 0 {
+				offset = 0
+			}
+			params := [][2]string{
+				{"$top", strconv.Itoa(limit)},
+				{"$skip", strconv.Itoa(offset)},
+			}
+			if f := argString(args, "filter"); f != "" {
+				params = append(params, [2]string{"$filter", f})
+			}
+			return callJSONGet(ctx, c, "/models/"+escapePath(model)+"?"+buildODataQuery(params), token)
 		},
 		"idempiere_model_get_record": func(ctx context.Context, args map[string]any, token string, c *rest.Client, _ bool) (map[string]any, error) {
 			model, err := requireString(args, "model")
@@ -303,15 +310,20 @@ func buildToolHandlers() map[string]toolFunc {
 			if err != nil {
 				return nil, err
 			}
-			q := url.Values{}
-			q.Set("$page_no", strconv.Itoa(argInt(args, "page_no", 0)))
+			pageNo := argInt(args, "page_no", 0)
+			if pageNo < 0 {
+				pageNo = 0
+			}
+			params := [][2]string{
+				{"$page_no", strconv.Itoa(pageNo)},
+			}
 			if f := argString(args, "filter"); f != "" {
-				q.Set("$filter", f)
+				params = append(params, [2]string{"$filter", f})
 			}
 			if sc := argString(args, "sort_column"); sc != "" {
-				q.Set("$sort_column", sc)
+				params = append(params, [2]string{"$sort_column", sc})
 			}
-			return callJSONGet(ctx, c, "/windows/"+escapePath(Slugify(wn))+"?"+q.Encode(), token)
+			return callJSONGet(ctx, c, "/windows/"+escapePath(Slugify(wn))+"?"+buildODataQuery(params), token)
 		},
 		"idempiere_window_create_record": func(ctx context.Context, args map[string]any, token string, c *rest.Client, _ bool) (map[string]any, error) {
 			wn, err := requireString(args, "window_name")
@@ -475,16 +487,25 @@ func buildToolHandlers() map[string]toolFunc {
 			if err != nil {
 				return nil, err
 			}
-			q := url.Values{}
-			q.Set("$top", strconv.Itoa(argInt(args, "limit", 10)))
-			q.Set("$skip", strconv.Itoa(argInt(args, "offset", 0)))
+			limit := argInt(args, "limit", 10)
+			if limit < 0 {
+				limit = 10
+			}
+			offset := argInt(args, "offset", 0)
+			if offset < 0 {
+				offset = 0
+			}
+			params := [][2]string{
+				{"$top", strconv.Itoa(limit)},
+				{"$skip", strconv.Itoa(offset)},
+			}
 			if f := argString(args, "filter"); f != "" {
-				q.Set("$filter", f)
+				params = append(params, [2]string{"$filter", f})
 			}
 			if sc := argString(args, "sort_column"); sc != "" {
-				q.Set("$orderby", sc)
+				params = append(params, [2]string{"$orderby", sc})
 			}
-			return callJSONGet(ctx, c, "/views/"+escapePath(Slugify(vn))+"?"+q.Encode(), token)
+			return callJSONGet(ctx, c, "/views/"+escapePath(Slugify(vn))+"?"+buildODataQuery(params), token)
 		},
 		"idempiere_view_create_record": func(ctx context.Context, args map[string]any, token string, c *rest.Client, _ bool) (map[string]any, error) {
 			vn, err := requireString(args, "viewName")
@@ -650,7 +671,7 @@ func buildToolHandlers() map[string]toolFunc {
 		},
 		"idempiere_cache_reset": func(ctx context.Context, args map[string]any, token string, c *rest.Client, _ bool) (map[string]any, error) {
 			path := "/caches"
-			if _, ok := args["record_id"]; ok {
+			if v, ok := args["record_id"]; ok && v != nil {
 				path += "?record_id=" + strconv.Itoa(argInt(args, "record_id", 0))
 			}
 			return callJSONDelete(ctx, c, path, token, nil)
@@ -713,18 +734,23 @@ func buildToolHandlers() map[string]toolFunc {
 			if err != nil {
 				return nil, err
 			}
-			q := url.Values{}
-			q.Set("$page_no", strconv.Itoa(argInt(args, "page_no", 0)))
+			pageNo := argInt(args, "page_no", 0)
+			if pageNo < 0 {
+				pageNo = 0
+			}
+			params := [][2]string{
+				{"$page_no", strconv.Itoa(pageNo)},
+			}
 			if p := argString(args, "parameters"); p != "" {
-				q.Set("$parameters", p)
+				params = append(params, [2]string{"$parameters", p})
 			}
 			if w := argString(args, "where_clause"); w != "" {
-				q.Set("$where_clause", w)
+				params = append(params, [2]string{"$where_clause", w})
 			}
 			if o := argString(args, "order_by"); o != "" {
-				q.Set("$order_by", o)
+				params = append(params, [2]string{"$orderby", o})
 			}
-			return callJSONGet(ctx, c, "/infos/"+escapePath(Slugify(slug))+"?"+q.Encode(), token)
+			return callJSONGet(ctx, c, "/infos/"+escapePath(Slugify(slug))+"?"+buildODataQuery(params), token)
 		},
 		"idempiere_info_get_info_window_columns": func(ctx context.Context, args map[string]any, token string, c *rest.Client, _ bool) (map[string]any, error) {
 			slug, err := requireString(args, "infoSlug")
@@ -818,15 +844,15 @@ func buildToolHandlers() map[string]toolFunc {
 
 		// --- Status Lines (2) ---
 		"idempiere_status_list_status_lines": func(ctx context.Context, args map[string]any, token string, c *rest.Client, _ bool) (map[string]any, error) {
-			q := url.Values{}
+			var params [][2]string
 			if f := argString(args, "filter"); f != "" {
-				q.Set("$filter", f)
+				params = append(params, [2]string{"$filter", f})
 			}
 			if argBool(args, "with_messages", false) {
-				q.Set("with_messages", "true")
+				params = append(params, [2]string{"with_messages", "true"})
 			}
 			path := "/statuslines"
-			if enc := q.Encode(); enc != "" {
+			if enc := buildODataQuery(params); enc != "" {
 				path += "?" + enc
 			}
 			return callJSONGet(ctx, c, path, token)
@@ -853,10 +879,10 @@ func buildToolHandlers() map[string]toolFunc {
 				return nil, err
 			}
 			q := url.Values{}
-			if _, ok := args["width"]; ok {
+			if v, ok := args["width"]; ok && v != nil {
 				q.Set("width", strconv.Itoa(argInt(args, "width", 0)))
 			}
-			if _, ok := args["height"]; ok {
+			if v, ok := args["height"]; ok && v != nil {
 				q.Set("height", strconv.Itoa(argInt(args, "height", 0)))
 			}
 			jsonFlag := argString(args, "json")
@@ -946,7 +972,7 @@ func buildToolHandlers() map[string]toolFunc {
 				return nil, err
 			}
 			path := "/uploads/" + escapePath(uid)
-			if _, ok := args["expiresInSeconds"]; ok {
+			if v, ok := args["expiresInSeconds"]; ok && v != nil {
 				path += "?expiresInSeconds=" + strconv.Itoa(argInt(args, "expiresInSeconds", 0))
 			}
 			return callJSONGet(ctx, c, path, token)
@@ -988,7 +1014,7 @@ func buildToolHandlers() map[string]toolFunc {
 				return nil, errors.New("missing or invalid 'data' object")
 			}
 			path := "/batch"
-			if _, exists := args["transaction"]; exists {
+			if v, exists := args["transaction"]; exists && v != nil {
 				path += fmt.Sprintf("?transaction=%t", argBool(args, "transaction", true))
 			}
 			return callJSONPost(ctx, c, path, data, token, nil)

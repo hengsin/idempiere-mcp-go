@@ -16,19 +16,22 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
 	clientIDPrefix     = "mcp1."
 	refreshTokenPrefix = "rt1."
+	accessTokenPrefix  = "at1."
 	maxClientNameLen   = 128
 	maxRedirectURIs    = 10
 	maxRedirectURILen  = 512
 )
 
 var (
-	schemePattern  = regexp.MustCompile(`^[a-z][a-z0-9+.-]{1,63}$`)
-	blockedSchemes = map[string]bool{
+	schemePattern         = regexp.MustCompile(`^[a-z][a-z0-9+.-]{1,63}$`)
+	pkceS256ChallengeExpr = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
+	blockedSchemes        = map[string]bool{
 		"javascript": true,
 		"data":       true,
 		"vbscript":   true,
@@ -43,10 +46,12 @@ var (
 )
 
 // Crypto provides domain-separated HMAC-SHA256 signing (for stateless RFC 7591 DCR)
-// and AES-256-GCM AEAD encryption (for stateless refresh tokens and ephemeral OAuth secrets).
+// and AES-256-GCM AEAD encryption (for stateless refresh tokens, dynamic access tokens,
+// and ephemeral OAuth secrets).
 type Crypto struct {
 	dcrKey         []byte
 	refreshAEAD    cipher.AEAD
+	accessAEAD     cipher.AEAD
 	flowStateAEAD  cipher.AEAD
 	allowedSchemes []string
 }
@@ -57,23 +62,15 @@ func NewCrypto(masterSecret []byte, allowedRedirectSchemes []string) (*Crypto, e
 		return nil, errors.New("master OAuth secret must not be empty")
 	}
 	dcrKey := deriveKey(masterSecret, "idempiere-mcp-go:dcr-hmac-v1")
-	refreshKey := deriveKey(masterSecret, "idempiere-mcp-go:refresh-aead-v1")
-	flowKey := deriveKey(masterSecret, "idempiere-mcp-go:flow-aead-v1")
-
-	refreshBlock, err := aes.NewCipher(refreshKey)
+	refreshAEAD, err := newAESGCM(deriveKey(masterSecret, "idempiere-mcp-go:refresh-aead-v1"))
 	if err != nil {
 		return nil, err
 	}
-	refreshAEAD, err := cipher.NewGCM(refreshBlock)
+	accessAEAD, err := newAESGCM(deriveKey(masterSecret, "idempiere-mcp-go:access-aead-v1"))
 	if err != nil {
 		return nil, err
 	}
-
-	flowBlock, err := aes.NewCipher(flowKey)
-	if err != nil {
-		return nil, err
-	}
-	flowAEAD, err := cipher.NewGCM(flowBlock)
+	flowAEAD, err := newAESGCM(deriveKey(masterSecret, "idempiere-mcp-go:flow-aead-v1"))
 	if err != nil {
 		return nil, err
 	}
@@ -88,9 +85,18 @@ func NewCrypto(masterSecret []byte, allowedRedirectSchemes []string) (*Crypto, e
 	return &Crypto{
 		dcrKey:         dcrKey,
 		refreshAEAD:    refreshAEAD,
+		accessAEAD:     accessAEAD,
 		flowStateAEAD:  flowAEAD,
 		allowedSchemes: schemes,
 	}, nil
+}
+
+func newAESGCM(key []byte) (cipher.AEAD, error) {
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	return cipher.NewGCM(block)
 }
 
 func deriveKey(master []byte, domain string) []byte {
@@ -120,6 +126,11 @@ func ConstantTimeEquals(a, b string) bool {
 		return false
 	}
 	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
+}
+
+// IsValidPKCES256Challenge checks that challenge is a 43-character unpadded base64url SHA-256 digest.
+func IsValidPKCES256Challenge(challenge string) bool {
+	return pkceS256ChallengeExpr.MatchString(challenge)
 }
 
 // VerifyPKCES256 validates an OAuth 2.1 PKCE S256 verifier against its stored challenge.
@@ -189,10 +200,7 @@ func (c *Crypto) RegisterClient(raw map[string]any) (*RegisteredClient, error) {
 	if n, ok := raw["client_name"].(string); ok {
 		n = strings.TrimSpace(n)
 		if n != "" {
-			if len(n) > maxClientNameLen {
-				n = n[:maxClientNameLen]
-			}
-			clientName = n
+			clientName = truncateRunes(n, maxClientNameLen)
 		}
 	}
 
@@ -216,6 +224,20 @@ func (c *Crypto) RegisterClient(raw map[string]any) (*RegisteredClient, error) {
 		RedirectURIs: redirectURIs,
 		IssuedAt:     issuedAt,
 	}, nil
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	if utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	count := 0
+	for i := range s {
+		if count == maxRunes {
+			return s[:i]
+		}
+		count++
+	}
+	return s
 }
 
 // ResolveClient verifies the HMAC signature of a stateless DCR client_id and decodes its metadata.
@@ -307,7 +329,7 @@ func matchesLoopbackDynamicPort(registered, requested string) bool {
 	return uReg.Path == uReq.Path && uReg.RawQuery == uReq.RawQuery && uReg.Fragment == "" && uReq.Fragment == ""
 }
 
-// --- AEAD Sealing for Refresh Tokens & Ephemeral Flow Secrets ---
+// --- AEAD Sealing for Refresh Tokens, Dynamic Access Tokens & Ephemeral Flow Secrets ---
 
 // SealedRefreshPayload is encrypted inside the stateless MCP refresh token.
 type SealedRefreshPayload struct {
@@ -315,6 +337,7 @@ type SealedRefreshPayload struct {
 	TargetBaseURL    string `json:"u"`
 	TargetDynamic    bool   `json:"d,omitempty"`
 	RESTRefreshToken string `json:"r"`
+	MCPClientID      string `json:"cid,omitempty"`
 	ClientID         int    `json:"c"`
 	UserID           int    `json:"uid"`
 	IssuedAt         int64  `json:"iat"`
@@ -359,6 +382,55 @@ func (c *Crypto) OpenRefreshToken(token string) (*SealedRefreshPayload, error) {
 // IsSealedRefreshToken reports whether a token looks like an MCP-issued sealed refresh token.
 func IsSealedRefreshToken(token string) bool {
 	return strings.HasPrefix(token, refreshTokenPrefix)
+}
+
+// SealedAccessPayload binds a dynamic-mode OAuth access token to its validated target URL.
+type SealedAccessPayload struct {
+	TargetBaseURL   string `json:"u"`
+	RESTAccessToken string `json:"t"`
+	MCPClientID     string `json:"cid,omitempty"`
+	IssuedAt        int64  `json:"iat"`
+}
+
+// SealAccessToken encrypts a dynamic access token payload into an AEAD-authenticated token string.
+func (c *Crypto) SealAccessToken(p *SealedAccessPayload) (string, error) {
+	if p.IssuedAt == 0 {
+		p.IssuedAt = time.Now().Unix()
+	}
+	plaintext, err := json.Marshal(p)
+	if err != nil {
+		return "", err
+	}
+	sealed, err := sealAESGCM(c.accessAEAD, plaintext, []byte(accessTokenPrefix))
+	if err != nil {
+		return "", err
+	}
+	return accessTokenPrefix + sealed, nil
+}
+
+// OpenAccessToken decrypts and authenticates a sealed dynamic access token.
+func (c *Crypto) OpenAccessToken(token string) (*SealedAccessPayload, error) {
+	if !strings.HasPrefix(token, accessTokenPrefix) {
+		return nil, errors.New("invalid access token format")
+	}
+	raw := strings.TrimPrefix(token, accessTokenPrefix)
+	plaintext, err := openAESGCM(c.accessAEAD, raw, []byte(accessTokenPrefix))
+	if err != nil {
+		return nil, errors.New("invalid or tampered access token")
+	}
+	var p SealedAccessPayload
+	if err := json.Unmarshal(plaintext, &p); err != nil {
+		return nil, errors.New("corrupt access token payload")
+	}
+	if p.TargetBaseURL == "" || p.RESTAccessToken == "" {
+		return nil, errors.New("incomplete access token payload")
+	}
+	return &p, nil
+}
+
+// IsSealedAccessToken reports whether a token is an MCP-issued sealed dynamic access token.
+func IsSealedAccessToken(token string) bool {
+	return strings.HasPrefix(token, accessTokenPrefix)
 }
 
 // SealSecret encrypts an ephemeral secret (e.g. pre-auth token or auth code bundle) for storage.

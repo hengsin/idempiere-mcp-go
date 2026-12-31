@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -54,5 +55,25 @@ func TestMemoryStoreExpirationAndRateLimit(t *testing.T) {
 	}
 	if st.AllowRequest("ip:1", 2, time.Minute) {
 		t.Fatal("request 3 should be rate limited")
+	}
+}
+
+func TestMemoryStoreCapacityCap(t *testing.T) {
+	st := NewMemoryStore()
+	ctx := context.Background()
+	future := time.Now().Add(time.Minute)
+
+	st.mu.Lock()
+	for i := 0; i < defaultMaxFlows; i++ {
+		st.flows["f"+strconv.Itoa(i)] = memEntry{raw: []byte("{}"), expiresAt: future}
+	}
+	st.mu.Unlock()
+
+	err := st.SaveFlow(ctx, &PendingAuthFlow{
+		FlowID:    "overflow-flow",
+		ExpiresAt: future,
+	})
+	if err != ErrStoreFull {
+		t.Fatalf("expected ErrStoreFull when store is full, got %v", err)
 	}
 }

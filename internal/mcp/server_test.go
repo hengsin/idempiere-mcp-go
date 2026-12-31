@@ -106,7 +106,7 @@ func TestHTTPStatelessProtocolAndAllowlist(t *testing.T) {
 	st := store.NewMemoryStore()
 	crypto, _ := oauth.NewCrypto(cfg.OAuthSecret, nil)
 	oh := oauth.NewHandler(cfg, res, st, crypto, nil)
-	h := NewHTTPHandler(cfg, res, NewServer(false), oh, nil)
+	h := NewHTTPHandler(cfg, res, NewServer(false), oh, crypto, nil)
 
 	// Missing bearer token -> 401 with RFC 9728 WWW-Authenticate pointing to /t/prod
 	req := httptest.NewRequest(http.MethodPost, "/t/prod/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"server/discover"}`))
@@ -119,6 +119,14 @@ func TestHTTPStatelessProtocolAndAllowlist(t *testing.T) {
 		t.Fatalf("unexpected WWW-Authenticate: %q", rec.Header().Get("WWW-Authenticate"))
 	}
 
+	// Well-known path boundary check: must NOT match arbitrary suffixes without '/'
+	req = httptest.NewRequest(http.MethodGet, "/.well-known/oauth-protected-resource-evil", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for /.well-known/oauth-protected-resource-evil, got %d", rec.Code)
+	}
+
 	// Trailing slash works with zero redirect
 	req = httptest.NewRequest(http.MethodPost, "/t/prod/mcp/", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"server/discover"}`))
 	req.Header.Set("Authorization", "Bearer valid-tok")
@@ -128,6 +136,15 @@ func TestHTTPStatelessProtocolAndAllowlist(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"protocolVersion":"2026-07-28"`) {
 		t.Fatalf("discover failed: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Non-object JSON array -> JSON-RPC -32600 Invalid Request (not -32700 Parse error)
+	req = httptest.NewRequest(http.MethodPost, "/t/prod/mcp", strings.NewReader(`[1,2,3]`))
+	req.Header.Set("Authorization", "Bearer valid-tok")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if !strings.Contains(rec.Body.String(), `-32600`) {
+		t.Fatalf("expected -32600 for JSON array, got %s", rec.Body.String())
 	}
 
 	// Legacy initialize rejected
@@ -178,7 +195,155 @@ func TestHTTPStatelessProtocolAndAllowlist(t *testing.T) {
 	}
 }
 
-func TestStdioTransport(t *testing.T) {
+func TestDynamicSealedAccessTokenOnHTTPAndCrossTargetRejection(t *testing.T) {
+	mockREST := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer inner-rest-jwt" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		// Include < and & to verify SetEscapeHTML(false)
+		_, _ = w.Write([]byte(`{"expr":"a < b & c > d"}`))
+	}))
+	defer mockREST.Close()
+
+	cfg := &config.Config{
+		AllowDynamicTarget:       true,
+		AllowInsecureDynamicHTTP: true,
+		PublicURL:                "https://mcp.example.com",
+		OAuthSecret:              []byte("secret-key-for-dynamic-http-tests"),
+		AuthCodeTTL:              time.Minute,
+		FlowTTL:                  5 * time.Minute,
+		CORSOrigin:               "*",
+	}
+	res := target.NewResolver(cfg)
+	st := store.NewMemoryStore()
+	crypto, _ := oauth.NewCrypto(cfg.OAuthSecret, nil)
+	oh := oauth.NewHandler(cfg, res, st, crypto, nil)
+	h := NewHTTPHandler(cfg, res, NewServer(false), oh, crypto, nil)
+
+	// Invalid ?target= without auth must return 400 (not 401 reflecting invalid target)
+	badReq := httptest.NewRequest(http.MethodPost, "/mcp?target="+strings.ReplaceAll("ftp://evil.example/api/v1", ":", "%3A"), strings.NewReader(`{}`))
+	badRec := httptest.NewRecorder()
+	h.ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid ?target= without auth, got %d", badRec.Code)
+	}
+
+	// Sealed at1.* token works on POST /mcp WITHOUT ?target=
+	sealedAT, err := crypto.SealAccessToken(&oauth.SealedAccessPayload{
+		TargetBaseURL:   mockREST.URL + "/api/v1",
+		RESTAccessToken: "inner-rest-jwt",
+	})
+	if err != nil {
+		t.Fatalf("SealAccessToken: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"idempiere_model_list_models","arguments":{}}}`))
+	req.Header.Set("Authorization", "Bearer "+sealedAT)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 with sealed at1.* token, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), `\u003c`) || strings.Contains(rec.Body.String(), `\u0026`) {
+		t.Fatalf("expected unescaped HTML chars in JSON response, got %s", rec.Body.String())
+	}
+
+	// Cross-target replay: sealed at1.* token used with a DIFFERENT ?target= must return 401
+	replayReq := httptest.NewRequest(http.MethodPost, "/mcp?target=https://other.example.com/api/v1", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"server/discover"}`))
+	replayReq.Header.Set("Authorization", "Bearer "+sealedAT)
+	replayRec := httptest.NewRecorder()
+	h.ServeHTTP(replayRec, replayReq)
+	if replayRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on cross-target replay of at1.* token, got %d", replayRec.Code)
+	}
+}
+
+func TestSlugifyDiacriticsAndAttachmentNormalization(t *testing.T) {
+	cases := map[string]string{
+		"Business Partner": "business-partner",
+		"Facturación":      "facturacion",
+		"Café & Menú":      "cafe-menu",
+		"Über Groß":        "uber-gro",
+		"Cafe\u0301":       "cafe",
+		"Łódź":             "lodz",
+	}
+	for in, want := range cases {
+		if got := Slugify(in); got != want {
+			t.Errorf("Slugify(%q) = %q, want %q", in, got, want)
+		}
+	}
+
+	// Unpadded base64url must be re-encoded as standard padded base64
+	rawBytes := []byte{0xfb, 0xff, 0xfe, 0x01} // base64url uses '-' and '_'
+	urlB64 := base64.RawURLEncoding.EncodeToString(rawBytes)
+	stdB64 := base64.StdEncoding.EncodeToString(rawBytes)
+	got, err := resolveAttachmentPayload(map[string]any{"data": urlB64, "name": "bin.dat"}, false)
+	if err != nil || got["data"] != stdB64 {
+		t.Fatalf("expected normalized StdEncoding %q, got %+v err=%v", stdB64, got, err)
+	}
+
+	// Stringified JSON object in 'data'
+	gotStrJSON, err := resolveAttachmentPayload(map[string]any{
+		"data": `{"name":"doc.txt","data":"` + urlB64 + `","overwrite":true}`,
+	}, false)
+	if err != nil || gotStrJSON["name"] != "doc.txt" || gotStrJSON["data"] != stdB64 || gotStrJSON["overwrite"] != true {
+		t.Fatalf("stringified JSON attachment failed: %+v err=%v", gotStrJSON, err)
+	}
+}
+
+func TestODataQueriesAndExplicitNullOptionalArgs(t *testing.T) {
+	var seenRawQueries []string
+	var seenHeaders []http.Header
+	mockREST := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenRawQueries = append(seenRawQueries, r.URL.Path+"?"+r.URL.RawQuery)
+		seenHeaders = append(seenHeaders, r.Header.Clone())
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer mockREST.Close()
+
+	srv := NewServer(false)
+	client := rest.NewClient(mockREST.URL, mockREST.Client())
+
+	calls := []string{
+		// Literal $top, $skip, $filter + negative clamping
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"idempiere_model_search_records","arguments":{"model":"C_Order","limit":-5,"offset":-2,"filter":"IsActive eq true"}}}`,
+		// Info window sends $orderby (not $order_by)
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"idempiere_info_get_info_window_data","arguments":{"infoSlug":"Product Info","order_by":"Name"}}}`,
+		// Explicit null optional args must NOT emit ?record_id=0 or X-ID-LogMigrationScript: N
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"idempiere_cache_reset","arguments":{"record_id":null}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"idempiere_execute_batch","arguments":{"data":{"ops":[]},"transaction":null}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"idempiere_model_create_record","arguments":{"model":"C_Order","data":{"Name":"A"},"logMigrationScript":null,"adempiereSys":null}}}`,
+	}
+
+	for _, raw := range calls {
+		var req Request
+		if err := json.Unmarshal([]byte(raw), &req); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := srv.Process(context.Background(), &req, "tok", client)
+		if err != nil || resp.Error != nil {
+			t.Fatalf("Process(%s) failed: resp=%+v err=%v", raw, resp, err)
+		}
+	}
+
+	if seenRawQueries[0] != "/models/C_Order?$top=10&$skip=0&$filter=IsActive+eq+true" {
+		t.Fatalf("unexpected model search query: %q", seenRawQueries[0])
+	}
+	if seenRawQueries[1] != "/infos/product-info?$page_no=0&$orderby=Name" {
+		t.Fatalf("unexpected info window query: %q", seenRawQueries[1])
+	}
+	if seenRawQueries[2] != "/caches?" {
+		t.Fatalf("expected no record_id query for null, got %q", seenRawQueries[2])
+	}
+	if seenRawQueries[3] != "/batch?" {
+		t.Fatalf("expected no transaction query for null, got %q", seenRawQueries[3])
+	}
+	if seenHeaders[4].Get(rest.HeaderLogMigrationScript) != "" || seenHeaders[4].Get(rest.HeaderAdempiereSys) != "" {
+		t.Fatalf("expected no migration headers for null args, got %v", seenHeaders[4])
+	}
+}
+
+func TestStdioTransportAndContextCancel(t *testing.T) {
 	mockREST := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"models": []string{"C_Order"}})
 	}))
@@ -203,5 +368,52 @@ func TestStdioTransport(t *testing.T) {
 	}
 	if !strings.Contains(lines[0], "2026-07-28") || !strings.Contains(lines[1], "C_Order") {
 		t.Fatalf("unexpected stdio output: %v", lines)
+	}
+
+	// Verify RunStdio unblocks promptly on context cancellation even when stdin is idle
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	defer pr.Close()
+	defer pw.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- RunStdio(ctx, srv, client, "tok", pr, &bytes.Buffer{}, nil)
+	}()
+	cancel()
+	select {
+	case err := <-done:
+		if err != context.Canceled {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("RunStdio did not exit promptly after context cancellation")
+	}
+}
+
+func TestHTTPOversizedBodyReturns413(t *testing.T) {
+	cfg := &config.Config{
+		RestURL:     "https://erp.example.com/api/v1",
+		PublicURL:   "https://mcp.example.com",
+		OAuthSecret: []byte("secret-key-for-413-body-test-123"),
+		AuthCodeTTL: time.Minute,
+		FlowTTL:     5 * time.Minute,
+		CORSOrigin:  "*",
+	}
+	res := target.NewResolver(cfg)
+	st := store.NewMemoryStore()
+	crypto, _ := oauth.NewCrypto(cfg.OAuthSecret, nil)
+	oh := oauth.NewHandler(cfg, res, st, crypto, nil)
+	h := NewHTTPHandler(cfg, res, NewServer(false), oh, crypto, nil)
+
+	oversized := strings.Repeat("a", maxMCPBodyBytes+1)
+	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(oversized))
+	req.Header.Set("Authorization", "Bearer tok")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for oversized MCP body, got %d", rec.Code)
 	}
 }

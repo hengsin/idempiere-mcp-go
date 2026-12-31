@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,15 +17,22 @@ import (
 type Server struct {
 	allowLocalFiles bool
 	tools           []Tool
+	toolsJSON       json.RawMessage
 	handlers        map[string]toolFunc
 }
 
 // NewServer constructs a stateless MCP Server.
 // allowLocalFiles must be false for HTTP/remote deployments and true only for local stdio.
 func NewServer(allowLocalFiles bool) *Server {
+	tools := buildToolCatalog(allowLocalFiles)
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(tools)
 	return &Server{
 		allowLocalFiles: allowLocalFiles,
-		tools:           buildToolCatalog(allowLocalFiles),
+		tools:           tools,
+		toolsJSON:       json.RawMessage(bytes.TrimSpace(buf.Bytes())),
 		handlers:        buildToolHandlers(),
 	}
 }
@@ -53,7 +61,7 @@ func (s *Server) Process(ctx context.Context, req *Request, token string, client
 
 	case "tools/list":
 		return newSuccess(req.ID, map[string]any{
-			"tools":      s.tools,
+			"tools":      s.toolsJSON,
 			"ttlMs":      int64(3600000),
 			"cacheScope": "public",
 		}), nil
@@ -111,7 +119,9 @@ func (s *Server) handleToolCall(ctx context.Context, req *Request, token string,
 		Arguments map[string]any `json:"arguments"`
 	}
 	if len(req.Params) > 0 {
-		if err := json.Unmarshal(req.Params, &params); err != nil {
+		dec := json.NewDecoder(bytes.NewReader(req.Params))
+		dec.UseNumber()
+		if err := dec.Decode(&params); err != nil {
 			return newError(req.ID, ErrInvalidParams, "Invalid tool call params: "+err.Error()), nil
 		}
 	}

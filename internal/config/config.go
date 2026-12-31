@@ -8,23 +8,29 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 )
 
 const (
-	DefaultPort                 = "8080"
-	DefaultCorsOrigin           = "*"
-	DefaultAuthCodeTTL          = 120 * time.Second
-	DefaultFlowTTL              = 600 * time.Second
-	DefaultHTTPTimeout          = 60 * time.Second
-	DefaultConnectTimeout       = 20 * time.Second
-	DefaultFirestoreCollection  = "idempiere_mcp_oauth"
-	StateStoreMemory            = "memory"
-	StateStoreFirestore         = "firestore"
-	TransportHTTP               = "http"
-	TransportStdio              = "stdio"
+	DefaultPort                = "8080"
+	DefaultCorsOrigin          = "*"
+	DefaultAuthCodeTTL         = 120 * time.Second
+	DefaultFlowTTL             = 600 * time.Second
+	DefaultHTTPTimeout         = 60 * time.Second
+	DefaultConnectTimeout      = 20 * time.Second
+	DefaultFirestoreCollection = "idempiere_mcp_oauth"
+	StateStoreMemory           = "memory"
+	StateStoreFirestore        = "firestore"
+	TransportHTTP              = "http"
+	TransportStdio             = "stdio"
+)
+
+var (
+	validAliasPattern     = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
+	validFirestoreIDRegex = regexp.MustCompile(`^[a-zA-Z0-9_().-]{1,128}$`)
 )
 
 // Config holds all runtime configuration for idempiere-mcp-go.
@@ -33,20 +39,24 @@ type Config struct {
 	Port      string
 	PublicURL string // Optional explicit public origin (scheme://host[:port]) for OAuth metadata
 
+	// Proxy trust configuration (number of trusted reverse-proxy hops in front of this server, e.g. 1 on Cloud Run)
+	TrustProxyHops int
+
 	// Target URL configuration
-	RestURL                   string            // Single mode: IDEMPIERE_REST_URL
-	Targets                   map[string]string // Allowlist mode: MCP_TARGETS (JSON object alias->url)
-	AllowDynamicTarget        bool              // Dynamic mode: MCP_ALLOW_DYNAMIC_TARGET=true
-	AllowInsecureDynamicHTTP  bool              // Dev-only: MCP_ALLOW_INSECURE_DYNAMIC_HTTP=true
+	RestURL                  string            // Single mode: IDEMPIERE_REST_URL
+	Targets                  map[string]string // Allowlist mode: MCP_TARGETS (JSON object alias->url)
+	AllowDynamicTarget       bool              // Dynamic mode: MCP_ALLOW_DYNAMIC_TARGET=true
+	AllowInsecureDynamicHTTP bool              // Dev-only: MCP_ALLOW_INSECURE_DYNAMIC_HTTP=true
+	AllowedDynamicPorts      []string          // Optional: MCP_DYNAMIC_ALLOWED_PORTS (e.g. "443,8443")
 
 	// Local stdio auth
 	RestToken string // IDEMPIERE_REST_TOKEN
 
 	// OAuth 2.1 configuration
-	OAuthSecret          []byte
-	OAuthSecretEphemeral bool
-	AuthCodeTTL          time.Duration
-	FlowTTL              time.Duration
+	OAuthSecret            []byte
+	OAuthSecretEphemeral   bool
+	AuthCodeTTL            time.Duration
+	FlowTTL                time.Duration
 	AllowedRedirectSchemes []string
 
 	// State store (memory or firestore)
@@ -67,9 +77,11 @@ func Load(transportOverride string) (*Config, error) {
 		Transport:                strings.ToLower(getEnv("MCP_TRANSPORT", TransportHTTP)),
 		Port:                     getEnv("PORT", DefaultPort),
 		PublicURL:                normalizeOrigin(getEnv("MCP_PUBLIC_URL", "")),
+		TrustProxyHops:           getNonNegInt("MCP_TRUST_PROXY_HOPS", 0),
 		RestURL:                  normalizeBaseURL(getEnv("IDEMPIERE_REST_URL", "")),
 		AllowDynamicTarget:       getBool("MCP_ALLOW_DYNAMIC_TARGET", false),
 		AllowInsecureDynamicHTTP: getBool("MCP_ALLOW_INSECURE_DYNAMIC_HTTP", false),
+		AllowedDynamicPorts:      splitCSV(getEnv("MCP_DYNAMIC_ALLOWED_PORTS", "")),
 		RestToken:                strings.TrimSpace(getEnv("IDEMPIERE_REST_TOKEN", "")),
 		AuthCodeTTL:              time.Duration(getInt("MCP_OAUTH_AUTH_CODE_TTL_SECONDS", int(DefaultAuthCodeTTL.Seconds()))) * time.Second,
 		FlowTTL:                  time.Duration(getInt("MCP_OAUTH_FLOW_TTL_SECONDS", int(DefaultFlowTTL.Seconds()))) * time.Second,
@@ -98,7 +110,7 @@ func Load(transportOverride string) (*Config, error) {
 		cfg.Targets = make(map[string]string, len(parsed))
 		for alias, rawURL := range parsed {
 			alias = strings.TrimSpace(alias)
-			if alias == "" || strings.ContainsAny(alias, "/\\?&# ") {
+			if !IsValidAlias(alias) {
 				return nil, fmt.Errorf("invalid target alias %q in MCP_TARGETS", alias)
 			}
 			norm := normalizeBaseURL(rawURL)
@@ -106,6 +118,13 @@ func Load(transportOverride string) (*Config, error) {
 				return nil, fmt.Errorf("invalid URL for target %q: %w", alias, err)
 			}
 			cfg.Targets[alias] = norm
+		}
+	}
+
+	for _, p := range cfg.AllowedDynamicPorts {
+		n, err := strconv.Atoi(p)
+		if err != nil || n < 1 || n > 65535 {
+			return nil, fmt.Errorf("invalid port %q in MCP_DYNAMIC_ALLOWED_PORTS", p)
 		}
 	}
 
@@ -117,7 +136,7 @@ func Load(transportOverride string) (*Config, error) {
 
 	if cfg.PublicURL != "" {
 		u, err := url.Parse(cfg.PublicURL)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
 			return nil, fmt.Errorf("invalid MCP_PUBLIC_URL %q: must be scheme://host[:port]", cfg.PublicURL)
 		}
 	}
@@ -137,8 +156,15 @@ func Load(transportOverride string) (*Config, error) {
 	if cfg.StateStore != StateStoreMemory && cfg.StateStore != StateStoreFirestore {
 		return nil, fmt.Errorf("invalid MCP_STATE_STORE %q: must be %q or %q", cfg.StateStore, StateStoreMemory, StateStoreFirestore)
 	}
-	if cfg.StateStore == StateStoreFirestore && cfg.FirestoreProjectID == "" {
-		return nil, errors.New("FIRESTORE_PROJECT_ID (or GOOGLE_CLOUD_PROJECT) is required when MCP_STATE_STORE=firestore")
+	if cfg.StateStore == StateStoreFirestore {
+		if cfg.FirestoreProjectID == "" {
+			return nil, errors.New("FIRESTORE_PROJECT_ID (or GOOGLE_CLOUD_PROJECT) is required when MCP_STATE_STORE=firestore")
+		}
+		if !validFirestoreIDRegex.MatchString(cfg.FirestoreProjectID) ||
+			!validFirestoreIDRegex.MatchString(cfg.FirestoreDatabaseID) ||
+			!validFirestoreIDRegex.MatchString(cfg.FirestoreCollection) {
+			return nil, errors.New("invalid Firestore project, database, or collection identifier")
+		}
 	}
 
 	secret := strings.TrimSpace(firstNonEmpty(getEnv("MCP_OAUTH_SECRET", ""), getEnv("MCP_SECRET", "")))
@@ -157,6 +183,14 @@ func Load(transportOverride string) (*Config, error) {
 	}
 
 	return cfg, nil
+}
+
+// IsValidAlias validates a named target alias for safe URL path routing under /t/{alias}.
+func IsValidAlias(alias string) bool {
+	if alias == "" || alias == "." || alias == ".." || strings.Contains(alias, "..") {
+		return false
+	}
+	return validAliasPattern.MatchString(alias)
 }
 
 func validateStaticBaseURL(raw string) error {
@@ -217,6 +251,18 @@ func getInt(key string, fallback int) int {
 	}
 	n, err := strconv.Atoi(v)
 	if err != nil || n <= 0 {
+		return fallback
+	}
+	return n
+}
+
+func getNonNegInt(key string, fallback int) int {
+	v := getEnv(key, "")
+	if v == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 {
 		return fallback
 	}
 	return n

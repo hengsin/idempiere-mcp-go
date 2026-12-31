@@ -24,11 +24,12 @@ type HTTPHandler struct {
 	resolver *target.Resolver
 	server   *Server
 	oauth    *oauth.Handler
+	crypto   *oauth.Crypto
 	logger   *slog.Logger
 }
 
 // NewHTTPHandler constructs the root HTTP handler for Cloud Run / standalone web deployment.
-func NewHTTPHandler(cfg *config.Config, resolver *target.Resolver, srv *Server, oauthHandler *oauth.Handler, logger *slog.Logger) *HTTPHandler {
+func NewHTTPHandler(cfg *config.Config, resolver *target.Resolver, srv *Server, oauthHandler *oauth.Handler, crypto *oauth.Crypto, logger *slog.Logger) *HTTPHandler {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -37,6 +38,7 @@ func NewHTTPHandler(cfg *config.Config, resolver *target.Resolver, srv *Server, 
 		resolver: resolver,
 		server:   srv,
 		oauth:    oauthHandler,
+		crypto:   crypto,
 		logger:   logger,
 	}
 }
@@ -59,13 +61,13 @@ func (h *HTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// RFC 9728 / RFC 8414 origin-root well-known paths (including path-suffixed /t/{alias}/mcp forms)
-	if strings.HasPrefix(path, "/.well-known/oauth-protected-resource") {
+	// RFC 9728 / RFC 8414 origin-root well-known paths (exact or '/' boundary only)
+	if matchPathPrefix(path, "/.well-known/oauth-protected-resource") {
 		alias := extractAliasFromWellKnown(path, "/.well-known/oauth-protected-resource")
 		h.oauth.HandleProtectedResourceMetadata(w, r, alias)
 		return
 	}
-	if strings.HasPrefix(path, "/.well-known/oauth-authorization-server") {
+	if matchPathPrefix(path, "/.well-known/oauth-authorization-server") {
 		alias := extractAliasFromWellKnown(path, "/.well-known/oauth-authorization-server")
 		h.oauth.HandleAuthorizationServerMetadata(w, r, alias)
 		return
@@ -80,12 +82,12 @@ func (h *HTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Per-target well-known metadata aliases
+	// Per-target well-known metadata aliases and OAuth / MCP endpoints
 	switch {
-	case subpath == "/.well-known/oauth-protected-resource" || strings.HasPrefix(subpath, "/.well-known/oauth-protected-resource/"):
+	case matchPathPrefix(subpath, "/.well-known/oauth-protected-resource"):
 		h.oauth.HandleProtectedResourceMetadata(w, r, alias)
 		return
-	case subpath == "/.well-known/oauth-authorization-server":
+	case matchPathPrefix(subpath, "/.well-known/oauth-authorization-server"):
 		h.oauth.HandleAuthorizationServerMetadata(w, r, alias)
 		return
 	case subpath == "/oauth/register":
@@ -153,31 +155,81 @@ func (h *HTTPHandler) handleMCP(w http.ResponseWriter, r *http.Request, alias st
 		return
 	}
 
+	// Validate optional ?target= BEFORE sending any 401 WWW-Authenticate challenge
+	// so invalid/disabled targets return 400 and are never reflected into headers.
 	dynamicParam := strings.TrimSpace(r.URL.Query().Get("target"))
+	normalizedDynamic := ""
+	if alias == "" && dynamicParam != "" {
+		res, err := h.resolver.ResolveDynamic(dynamicParam)
+		if err != nil {
+			writeHTTPJSON(w, http.StatusBadRequest, map[string]string{
+				"error":             "invalid_target",
+				"error_description": err.Error(),
+			})
+			return
+		}
+		normalizedDynamic = res.BaseURL
+	}
+
 	token := extractBearerToken(r)
 	if token == "" {
-		h.sendUnauthorized(w, r, alias, dynamicParam, "", "Authentication required")
+		h.sendUnauthorized(w, r, alias, normalizedDynamic, "", "Authentication required")
 		return
 	}
 
-	resolved, err := h.resolver.ResolveFromParams(alias, dynamicParam)
-	if err != nil {
-		writeHTTPJSON(w, http.StatusBadRequest, map[string]string{
-			"error":             "invalid_target",
-			"error_description": err.Error(),
-		})
-		return
+	var (
+		resolved  *target.Resolved
+		restToken string
+		err       error
+	)
+
+	if oauth.IsSealedAccessToken(token) {
+		if h.crypto == nil || alias != "" {
+			h.sendUnauthorized(w, r, alias, normalizedDynamic, "invalid_token", "The access token is invalid or not valid for this endpoint")
+			return
+		}
+		payload, openErr := h.crypto.OpenAccessToken(token)
+		if openErr != nil {
+			h.sendUnauthorized(w, r, alias, normalizedDynamic, "invalid_token", "The access token is invalid or expired")
+			return
+		}
+		resolved, err = h.resolver.ResolveDynamic(payload.TargetBaseURL)
+		if err != nil {
+			h.sendUnauthorized(w, r, alias, normalizedDynamic, "invalid_token", "The access token target is no longer permitted")
+			return
+		}
+		if normalizedDynamic != "" && normalizedDynamic != resolved.BaseURL {
+			h.sendUnauthorized(w, r, alias, normalizedDynamic, "invalid_token", "The access token is not valid for the requested target")
+			return
+		}
+		restToken = payload.RESTAccessToken
+	} else {
+		resolved, err = h.resolver.ResolveFromParams(alias, normalizedDynamic)
+		if err != nil {
+			writeHTTPJSON(w, http.StatusBadRequest, map[string]string{
+				"error":             "invalid_target",
+				"error_description": err.Error(),
+			})
+			return
+		}
+		restToken = token
 	}
 
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxMCPBodyBytes))
+	r.Body = http.MaxBytesReader(w, r.Body, maxMCPBodyBytes)
+	body, err := io.ReadAll(r.Body)
 	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeHTTPJSON(w, http.StatusRequestEntityTooLarge, newError(nil, ErrInvalidRequest, "Request body exceeds maximum allowed size"))
+			return
+		}
 		writeHTTPJSON(w, http.StatusOK, newError(nil, ErrParseError, "Failed to read request body"))
 		return
 	}
 
-	var req Request
-	if err := json.Unmarshal(body, &req); err != nil {
-		writeHTTPJSON(w, http.StatusOK, newError(nil, ErrParseError, "Parse error: "+err.Error()))
+	req, parseErrResp := parseJSONRPCRequest(body)
+	if parseErrResp != nil {
+		writeHTTPJSON(w, http.StatusOK, parseErrResp)
 		return
 	}
 	if strings.TrimSpace(req.Method) == "" {
@@ -189,7 +241,7 @@ func (h *HTTPHandler) handleMCP(w http.ResponseWriter, r *http.Request, alias st
 		h.logger.Info("MCP HTTP request", "method", req.Method, "alias", alias, "target", resolved.BaseURL)
 	}
 
-	if headerErr := ValidateHeaders(&req,
+	if headerErr := ValidateHeaders(req,
 		r.Header.Get(HeaderProtocolVersion),
 		r.Header.Get(HeaderMethod),
 		r.Header.Get(HeaderName)); headerErr != nil {
@@ -198,10 +250,10 @@ func (h *HTTPHandler) handleMCP(w http.ResponseWriter, r *http.Request, alias st
 	}
 
 	restClient := rest.NewClient(resolved.BaseURL, h.resolver.HTTPClient(resolved))
-	resp, err := h.server.Process(r.Context(), &req, token, restClient)
+	resp, err := h.server.Process(r.Context(), req, restToken, restClient)
 	if err != nil {
 		if errors.Is(err, ErrUnauthorized) {
-			h.sendUnauthorized(w, r, alias, dynamicParam, "invalid_token", "The access token is invalid or expired")
+			h.sendUnauthorized(w, r, alias, normalizedDynamic, "invalid_token", "The access token is invalid or expired")
 			return
 		}
 		h.logger.Error("MCP request processing error", "method", req.Method, "err", err)
@@ -219,7 +271,7 @@ func (h *HTTPHandler) handleMCP(w http.ResponseWriter, r *http.Request, alias st
 }
 
 func (h *HTTPHandler) sendUnauthorized(w http.ResponseWriter, r *http.Request, alias, dynamicTarget, errCode, errDesc string) {
-	origin := oauth.ResolvePublicOrigin(r, h.cfg.PublicURL)
+	origin := oauth.ResolvePublicOrigin(r, h.cfg.PublicURL, h.cfg.TrustProxyHops)
 	if alias != "" {
 		dynamicTarget = ""
 	}
@@ -254,6 +306,10 @@ func extractBearerToken(r *http.Request) string {
 	return ""
 }
 
+func matchPathPrefix(path, prefix string) bool {
+	return path == prefix || strings.HasPrefix(path, prefix+"/")
+}
+
 func splitTargetPrefix(path string) (alias string, subpath string) {
 	if !strings.HasPrefix(path, "/t/") {
 		return "", path
@@ -282,5 +338,7 @@ func extractAliasFromWellKnown(path, prefix string) string {
 func writeHTTPJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json; charset=UTF-8")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(payload)
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(payload)
 }
